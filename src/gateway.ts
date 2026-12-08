@@ -242,8 +242,10 @@ export function createGateway(options: GatewayOptions): http.Server {
     if (!METHODS.includes(method)) return fail(problem('validation_failed', `Method ${method} is not supported`, `Use one of: ${METHODS.join(', ')}`));
     // Return the written row by default so an agent sees what was stored.
     if ((method === 'POST' || method === 'PATCH') && !headers.prefer) headers.prefer = 'return=representation';
+    // fetch refuses a body on GET/HEAD; clients such as Postman may still send one, so it is ignored.
+    const payload = method === 'GET' || method === 'HEAD' ? Buffer.alloc(0) : body;
     const send = () => fetch(`${options.postgrestUrl}/${model}${search}`, {
-      method, headers, ...(body.length ? { body: new Uint8Array(body) } : {})
+      method, headers, ...(payload.length ? { body: new Uint8Array(payload) } : {})
     });
     let upstream = await send();
     // Right after a model change PostgREST answers 404 with an empty body until its schema cache reloads. Nothing ran, so retrying is safe.

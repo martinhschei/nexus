@@ -88,6 +88,16 @@ test('writes default to returning the row; upstream errors become problems', asy
   assert.equal(unknown.suggestion, 'name');
 });
 
+test('a GET that carries a body (some clients send one) is not a server error', async () => {
+  reply = { status: 200, body: [] };
+  const status = await new Promise<number>((resolve, reject) => {
+    const r = http.request(`${base}/api/v1/data/customer`, { method: 'GET', headers: { ...auth(), 'content-type': 'application/json', 'content-length': '2' } }, (res) => { res.resume(); resolve(res.statusCode ?? 0); });
+    r.on('error', reject);
+    r.end('{}');
+  });
+  assert.equal(status, 200);
+});
+
 test('models endpoint describes models with their endpoints', async () => {
   const list = await (await fetch(`${base}/api/v1/models`, { headers: auth() })).json() as Array<{ name: string; endpoints: unknown[] }>;
   assert.equal(list[0]?.name, 'customer');
