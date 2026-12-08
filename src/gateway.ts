@@ -18,6 +18,8 @@ import { recordRead, type ReadEvent } from './audit.js';
 import { pooledProvider, type DbProvider } from './ext-db.js';
 import pg from 'pg';
 import type { StoredExtension } from './admin.js';
+import type { StreamHub } from './stream.js';
+import { createStreamHub } from './stream.js';
 
 // The public face of Nexus. Authenticates (dev tokens for now), forwards data requests to PostgREST, and turns
 // every error into problem+json so an agent always gets a hint. PostgREST is never reachable directly.
@@ -34,6 +36,8 @@ export interface GatewayOptions {
   /** Database access for extensions (ctx.db); without it extensions that declare access cannot run. */
   extensionDb?: DbProvider;
   recordRead?: (event: ReadEvent) => Promise<void>;
+  /** Live updates (GET /api/v1/stream); without it the stream routes do not exist. */
+  stream?: StreamHub;
 }
 
 const DATA_ROLES = ['web_user', 'integration', 'service'];
@@ -42,7 +46,7 @@ const METHODS = ['GET', 'HEAD', 'POST', 'PATCH', 'DELETE'];
 const MAX_BODY = 1024 * 1024;
 const FORWARD = ['authorization', 'content-type', 'accept', 'prefer', 'range'];
 
-type Reply = { status: number; body: unknown; headers?: Record<string, string> };
+type Reply = { status: number; body: unknown; headers?: Record<string, string>; takeover?: (res: http.ServerResponse) => void };
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): Reply => ({ status, body, headers });
 const safeParse = (text: string): unknown => { try { return JSON.parse(text); } catch { return text; } };
 const fail = (p: Problem, headers: Record<string, string> = {}): Reply => json(p.status ?? 500, p, { 'content-type': 'application/problem+json; charset=utf-8', ...headers });
@@ -70,6 +74,43 @@ function fromPostgrestRaw(status: number, body: { code?: string; message?: strin
   const column = /column "([^"]+)"/.exec(message)?.[1];
   const detail = body.details ?? '';
   return translatePgError({ code, message: message + (detail ? ` ${detail}` : ''), ...(constraint ? { constraint } : {}), ...(column ? { column } : {}), detail }, specs, model, ctx);
+}
+
+function tokenExpiry(header: string | undefined): number {
+  try {
+    const exp = JSON.parse(Buffer.from(String(header).split('.')[1] ?? '', 'base64url').toString()).exp;
+    if (typeof exp === 'number') return exp * 1000;
+  } catch { /* not a decodable token */ }
+  return Date.now() + 3600_000;
+}
+
+const roomParams = (url: URL): string[] => url.searchParams.getAll('room').flatMap((r) => r.split(',')).map((r) => r.trim()).filter(Boolean);
+
+// Live updates. Browsers' EventSource cannot send an Authorization header, so POST /stream/ticket trades the token
+// for a single-use ticket that opens the stream once, within 30 seconds.
+async function streamRoute(req: http.IncomingMessage, url: URL, path: string, body: Buffer, user: NexusUser | undefined, authProblem: Problem | undefined, hub: StreamHub): Promise<Reply> {
+  if (path.endsWith('/ticket')) {
+    if (req.method !== 'POST') return fail({ ...problem('validation_failed', 'Use POST', 'POST /api/v1/stream/ticket with {"rooms":["project:7"]}'), status: 405 });
+    if (!user) return fail(authProblem as Problem);
+    let rooms: unknown;
+    try { rooms = (JSON.parse(body.toString('utf8') || '{}') as { rooms?: unknown }).rooms; } catch { rooms = undefined; }
+    if (!Array.isArray(rooms) || !rooms.length || rooms.some((r) => typeof r !== 'string')) return fail(problem('validation_failed', 'Send {"rooms": ["project:7"]}', 'A room is <model>:<id>, "tenant" or "user:<your id>"', { location: { pointer: '/rooms' } }));
+    return json(200, { ticket: hub.issueTicket(user, tokenExpiry(req.headers.authorization), rooms as string[]), expires_in: 30, use: 'GET /api/v1/stream?ticket=<ticket> (once)' });
+  }
+  if (req.method !== 'GET') return fail({ ...problem('validation_failed', 'Use GET', 'GET /api/v1/stream?room=project:7 (header Accept: text/event-stream)'), status: 405 });
+  const ticket = url.searchParams.get('ticket');
+  let who = user;
+  let exp = tokenExpiry(req.headers.authorization);
+  let rooms = roomParams(url);
+  if (ticket) {
+    const redeemed = hub.redeem(ticket);
+    if (!redeemed) return fail(problem('unauthorized', 'The ticket is invalid, already used or expired', 'Get a new one with POST /api/v1/stream/ticket and open the stream within 30 seconds'));
+    ({ user: who, exp, rooms } = redeemed);
+  } else if (!who) return fail(authProblem as Problem);
+  const last = req.headers['last-event-id'];
+  const opened = await hub.open({ user: who as NexusUser, exp, rooms, after: (Array.isArray(last) ? last[0] : last) ?? url.searchParams.get('after') ?? undefined, requestId: String(req.headers['x-request-id']) });
+  if (opened.problem) return fail(opened.problem);
+  return { status: 200, body: '', takeover: opened.takeover as (res: http.ServerResponse) => void };
 }
 
 export function createGateway(options: GatewayOptions): http.Server {
@@ -122,6 +163,8 @@ export function createGateway(options: GatewayOptions): http.Server {
     const page = req.method === 'GET' ? discovery[path] : undefined;
     // Open in development so an agent can start without a token; in production they need one like everything else.
     if (page && (options.development || user || path === '/llms.txt')) return page();
+
+    if (options.stream && (path === '/api/v1/stream' || path === '/api/v1/stream/ticket')) return streamRoute(req, url, path, body, user, auth.problem, options.stream);
 
     const needsAuth = path.startsWith('/api/v1/');
     if (needsAuth && !user) return fail(auth.problem as Problem);
@@ -293,6 +336,7 @@ export function createGateway(options: GatewayOptions): http.Server {
       console.error(`[${requestId}]`, error);
       reply = fail((error as NodeJS.ErrnoException).code === 'ECONNREFUSED' ? problem('database_unavailable', 'The data service is not reachable', 'Retry shortly') : problem('internal_error', 'The request failed unexpectedly', 'Retry; if it persists, report the request id'));
     }
+    if (reply.takeover) { reply.takeover(res); return; }
     const payload = typeof reply.body === 'string' ? reply.body : JSON.stringify(typeof reply.body === 'object' && reply.body && 'code' in reply.body ? { ...(reply.body as object), instance: req.url, request_id: requestId } : reply.body);
     res.writeHead(reply.status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-request-id': requestId, ...reply.headers });
     res.end(payload);
@@ -318,6 +362,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   maintainAudit();
   setInterval(maintainAudit, 6 * 3600 * 1000).unref();
   const loadModelSpecs = async (): Promise<ModelSpec[]> => (await extensionPool.query('SELECT spec FROM core.models ORDER BY name')).rows.map((r) => r.spec as ModelSpec);
+  const stream = createStreamHub({
+    pool: extensionPool,
+    loadSpecs: loadModelSpecs,
+    listen: async () => { const client = new pg.Client(connectionConfig('platform', env.PLATFORM_DB_PASSWORD as string)); await client.connect(); return client; }
+  });
+  stream.start().catch((e) => console.error('stream hub failed to start', e));
+  const pruneStream = (): void => { extensionPool.query('SELECT events.prune($1::interval)', [process.env.STREAM_RETENTION ?? '24 hours']).catch((e) => console.error('stream prune failed', e)); };
+  pruneStream();
+  setInterval(pruneStream, 3600 * 1000).unref();
   const server = createGateway({
     postgrestUrl: env.POSTGREST_URL ?? 'http://postgrest:3000',
     jwtSecret: env.JWT_SECRET as string,
@@ -326,6 +379,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     modelerUrl: env.MODELER_URL ?? 'http://modeler:8081',
     runnerUrl: env.RUNNER_URL ?? 'http://runner:8082',
     extensionDb: pooledProvider(extensionPool, loadModelSpecs),
+    stream,
     recordRead: (event) => recordRead(extensionPool, event),
     loadExtensions: () => withClient(connectionConfig('platform', env.PLATFORM_DB_PASSWORD as string), async (client) =>
       (await client.query('SELECT name, bundle, declaration FROM core.extensions ORDER BY name')).rows.map((r) => ({ name: r.name as string, file: `extensions/${r.name as string}.ts`, source: '', bundle: r.bundle as string, declaration: r.declaration })) as StoredExtension[]),

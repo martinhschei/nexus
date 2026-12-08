@@ -59,6 +59,7 @@ export const CATALOG = {
   unauthorized: { title: 'Authentication required', status: 401, fix: 'Send a valid bearer token (see /api/v1/guide)' },
   permission_denied: { title: 'Not allowed', status: 403, fix: 'Your role may not do this; check the endpoint roles and writable columns in the guide' },
   not_found: { title: 'Not found', status: 404, fix: 'Check the model name and id' },
+  too_many_streams: { title: 'Too many live connections', status: 429, fix: 'Reuse one stream connection for all rooms (up to 20 per connection) and close streams you no longer need' },
   internal_error: { title: 'Unexpected failure', status: 500, fix: 'Report this with the request id' }
 } as const;
 export type ProblemCode = keyof typeof CATALOG;

@@ -14,7 +14,11 @@ CREATE TABLE events.outbox (
 );
 CREATE INDEX outbox_at_idx ON events.outbox (at);
 REVOKE ALL ON events.outbox FROM PUBLIC;
-GRANT SELECT ON events.outbox TO platform;
+-- Highest id removed by retention: a client resuming from before it has missed events and must refetch.
+CREATE TABLE events.state (key text PRIMARY KEY, value bigint NOT NULL);
+INSERT INTO events.state VALUES ('pruned_up_to', 0);
+REVOKE ALL ON events.state FROM PUBLIC;
+GRANT SELECT ON events.outbox, events.state TO platform;
 
 -- Room names of one row. spec: [{"k":"ref","f":"project","m":"project"}, {"k":"self"}, {"k":"tenant"}, {"k":"user","f":"assignee"}]
 CREATE FUNCTION events.rooms(model text, spec jsonb, r jsonb) RETURNS text[] LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $$
@@ -73,8 +77,8 @@ $$;
 CREATE FUNCTION events.prune(retain interval DEFAULT interval '24 hours') RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE n bigint;
 BEGIN
-  DELETE FROM events.outbox WHERE at < now() - retain;
-  GET DIAGNOSTICS n = ROW_COUNT;
+  WITH gone AS (DELETE FROM events.outbox WHERE at < now() - retain RETURNING id), m AS (SELECT max(id) AS mx, count(*) AS c FROM gone)
+  UPDATE events.state s SET value = greatest(s.value, coalesce(m.mx, 0)) FROM m WHERE s.key = 'pruned_up_to' RETURNING m.c INTO n;
   RETURN n;
 END;
 $$;
