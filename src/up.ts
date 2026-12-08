@@ -99,14 +99,13 @@ export async function runUp(log: (line: string) => void = console.log): Promise<
   const env = await ensureStackEnv();
   const url = `http://localhost:${env.apiPort}`;
   if (env.created) log(`Created ${env.file} with generated development secrets.`);
-  if (!env.running) {
-    log(`Starting Nexus on ${url} (first build takes a few minutes)...`);
-    if (compose(['up', '-d', '--build']) !== 0) return { ok: false, url, message: 'docker compose failed; see the output above.' };
-    const deadline = Date.now() + 180_000;
-    while (!(await isHealthy(url))) {
-      if (Date.now() > deadline) return { ok: false, url, message: `Nexus did not become healthy within 3 minutes. Check \`docker compose logs api\` in ${FRAMEWORK_ROOT}.` };
-      await new Promise((r) => setTimeout(r, 1000));
-    }
+  // Always run compose: it is a no-op when nothing changed and rebuilds/recreates the services after a `git pull`.
+  log(env.running ? `Nexus is running on ${url}; rebuilding changed services (data is kept)...` : `Starting Nexus on ${url} (first build takes a few minutes)...`);
+  if (compose(['up', '-d', '--build']) !== 0) return { ok: false, url, message: 'docker compose failed; see the output above.' };
+  const deadline = Date.now() + 180_000;
+  while (!(await isHealthy(url))) {
+    if (Date.now() > deadline) return { ok: false, url, message: `Nexus did not become healthy within 3 minutes. Check \`docker compose logs api\` in ${FRAMEWORK_ROOT}.` };
+    await new Promise((r) => setTimeout(r, 1000));
   }
   const token = await devToken(url);
   return { ok: true, url, message: [`Nexus is running at ${url}`, `Agent entry point: ${url}/api/v1/guide  (short form: ${url}/llms.txt)`, token ? `Dev admin token (1 hour; the CLI fetches new ones itself): ${token}` : '', 'Next: `nexus init <folder>` to create a project, then open your AI agent in that folder.'].filter(Boolean).join('\n') };
