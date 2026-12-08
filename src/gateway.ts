@@ -8,6 +8,7 @@ import { CATALOG, didYouMean, problem, type Problem, type ProblemCode } from './
 import type { ModelSpec } from './models/spec.js';
 import { endpointsFor } from './models/plan.js';
 import { buildClient, buildGuide, buildOpenApi } from './agent-surface.js';
+import { buildFrontendBrief } from './frontend-brief.js';
 import { createUserResolver } from './users.js';
 import { signJwt } from './token.js';
 import { parseProviders, createAuthenticator, internalToken, type AuthProvider, type NexusUser, type UserResolver } from './auth.js';
@@ -109,8 +110,9 @@ export function createGateway(options: GatewayOptions): http.Server {
     const user = auth.user;
     const origin = `http://${req.headers.host ?? 'localhost'}`;
     const discovery: Record<string, () => Promise<Reply>> = {
-      '/llms.txt': async () => ({ status: 200, body: `# Nexus\n\n> Ready-made backend. Read ${origin}/api/v1/guide first, then use ${origin}/api/v1/client.ts or ${origin}/api/v1/openapi.json. Model JSON Schema: ${origin}/api/v1/model.schema.json. Custom endpoints: write extensions/<name>.ts against ${origin}/api/v1/sdk.ts (declaration schema ${origin}/api/v1/extension.schema.json).\n`, headers: { 'content-type': 'text/plain; charset=utf-8' } }),
+      '/llms.txt': async () => ({ status: 200, body: `# Nexus\n\n> Ready-made backend. Building a UI? Read ${origin}/api/v1/frontend.md (one page: sign-in, conventions, errors, every model with fields, rules and examples). Building or changing the backend: read ${origin}/api/v1/guide first, then use ${origin}/api/v1/client.ts or ${origin}/api/v1/openapi.json. Model JSON Schema: ${origin}/api/v1/model.schema.json. Custom endpoints: write extensions/<name>.ts against ${origin}/api/v1/sdk.ts (declaration schema ${origin}/api/v1/extension.schema.json).\n`, headers: { 'content-type': 'text/plain; charset=utf-8' } }),
       '/api/v1/guide': async () => ({ status: 200, body: buildGuide(await specs(), origin, options.development, (await extensions()).map((e) => e.declaration)), headers: { 'content-type': 'text/markdown; charset=utf-8' } }),
+      '/api/v1/frontend.md': async () => ({ status: 200, body: buildFrontendBrief(await specs(), origin, options.development, (await extensions()).map((e) => e.declaration)), headers: { 'content-type': 'text/markdown; charset=utf-8' } }),
       '/api/v1/openapi.json': async () => json(200, buildOpenApi(await specs(), origin, (await extensions()).map((e) => e.declaration))),
       '/api/v1/sdk.ts': async () => ({ status: 200, body: await readFile(new URL('../sdk/index.ts', import.meta.url), 'utf8'), headers: { 'content-type': 'text/plain; charset=utf-8' } }),
       '/api/v1/extension.schema.json': async () => ({ status: 200, body: await readFile(new URL('../contract/v1/extension.schema.json', import.meta.url), 'utf8'), headers: { 'content-type': 'application/schema+json' } }),
@@ -227,7 +229,7 @@ export function createGateway(options: GatewayOptions): http.Server {
       return reply;
     }
 
-    return fail(problem('not_found', `No endpoint ${req.method} ${path}`, 'Discovery (no token in dev): /api/v1/guide, /api/v1/openapi.json, /api/v1/client.ts, /api/v1/model.schema.json, /llms.txt. Data: GET /api/v1/models. Errors: GET /api/v1/problems'));
+    return fail(problem('not_found', `No endpoint ${req.method} ${path}`, 'Discovery (no token in dev): /api/v1/frontend.md (for UIs), /api/v1/guide, /api/v1/openapi.json, /api/v1/client.ts, /api/v1/model.schema.json, /llms.txt. Data: GET /api/v1/models. Errors: GET /api/v1/problems'));
   }
 
   async function dataCall(method: string, model: string, search: string, body: Buffer, headers: Record<string, string>, user?: NexusUser): Promise<Reply> {

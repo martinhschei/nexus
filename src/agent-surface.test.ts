@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { buildClient, buildGuide, buildOpenApi } from './agent-surface.js';
+import { buildFrontendBrief } from './frontend-brief.js';
 import type { ModelSpec } from './models/spec.js';
 
 const specs: ModelSpec[] = [
@@ -46,6 +47,13 @@ test('openapi describes every model, its rules and the problem schema', () => {
   assert.equal(doc.components.schemas.Customer?.properties?.id?.readOnly, true);
   assert.equal(doc.components.schemas.Rate?.properties?.nexus_tenant_id, undefined);
   assert.ok(doc.components.schemas.Problem);
+});
+
+test('the frontend brief covers sign-in, conventions, errors and every model', () => {
+  const brief = buildFrontendBrief([...specs, { name: 'note', description: 'A private note', fields: { body: { type: 'text', description: 'Body', required: true } }, access: { read: 'nexus_user_id = $caller' } }], 'http://nexus.test', true);
+  for (const part of ['/api/v1/dev/token', 'Authorization: Bearer', 'Prefer: count=exact', 'newest first', '### customer', '"free" | "pro"', 'interface Invoice', 'id of a customer', 'Shared reference data', 'nexus_user_id = $caller', '## 5. Custom endpoints', `{"name":"Acme"}`]) {
+    assert.ok(brief.includes(part), `brief is missing: ${part}`);
+  }
 });
 
 test('the guide tells an agent how to authenticate, discover, call and handle errors', () => {

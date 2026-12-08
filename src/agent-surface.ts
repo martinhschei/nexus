@@ -204,6 +204,7 @@ export function buildGuide(specsRaw: ModelSpec[], baseUrl: string, development: 
     'Send it on every call: `Authorization: Bearer <token>`. The tenant comes from the token; never send `nexus_tenant_id` or `nexus_user_id`. Nexus maps the token\'s provider+`sub` to its own user id (a uuid, created on first sight); that id is what appears as the actor everywhere inside Nexus, so a provider only needs `sub` to be unique per provider.', '',
     '## 2. Discover', '',
     `- \`GET ${baseUrl}/api/v1/models\` lists models, fields, rules and endpoints.`,
+    `- \`GET ${baseUrl}/api/v1/frontend.md\` is a one-page brief for building a UI: sign-in, conventions, paging, errors, and every model with fields, rules, who sees what and example calls. Give this to the agent that builds the frontend.`,
     `- \`GET ${baseUrl}/api/v1/openapi.json\` is the OpenAPI 3 document.`,
     `- \`GET ${baseUrl}/api/v1/client.ts\` is a typed TypeScript client (fetch only). Prefer it for frontends.`,
     `- \`GET ${baseUrl}/api/v1/problems\` lists every error code and its fix.`, '',
