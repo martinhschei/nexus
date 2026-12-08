@@ -69,6 +69,8 @@ Every problem has \`code\`, \`detail\`, \`hint\` (the exact change to make) and 
 
 ## Rules Nexus enforces for you
 Every row belongs to a tenant and a creating user, access is checked in the database, extensions only touch the models they declare in \`access\`, and every change is audited (\`GET /api/v1/audit\`). Mark personal or secret fields with \`"classification": "sensitive"\` so they never reach the audit trail.
+
+**Never send who the caller is.** The authenticated user is known from the token. Never put a user id, tenant id, email or role of the caller in a request body, query string or endpoint input (for example \`userId\`, \`owner_id\`, \`created_by\`, \`tenant_id\`): the client could send someone else's, and that is an impersonation hole. Read it from \`ctx.caller.sub\` in an extension, and let \`nexus_user_id\` fill itself in on data rows. Filter "my rows" with an access rule (\`$caller\`), not with a client-supplied id. A user id is only accepted as input when it names a *different* user (for example whom to share with), and then it must be a \`ref: "user"\` field.
 `;
 
 export interface InitResult { ok: boolean; dir: string; files: string[]; message: string }
