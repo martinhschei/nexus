@@ -2,6 +2,8 @@ import type pg from 'pg';
 import { problem, type Problem } from './problem.js';
 import { withScratch } from './scratch.js';
 import { createAll, endpointsFor, planSpecs, planSql, type Endpoint, type ModelPlan } from './models/plan.js';
+import { qi } from './models/compile.js';
+import type { Destructive } from './models/diff.js';
 import type { LoadedSpec, ModelSpec } from './models/spec.js';
 import { verifyPlan } from './models/verify.js';
 import { manifestFiles, manifestHash, parseSavedTest, runSavedTests, type EndpointRunner, type SavedTest } from './manifest.js';
@@ -19,6 +21,10 @@ export interface AdminResult {
   tests?: { passed: number; failed: number };
   applied?: boolean;
   timings_ms?: { clone: number; total: number };
+  // Data-losing or data-rejecting changes the caller accepted, with the number of rows at risk. Shown by plan, check and apply.
+  destructive?: Destructive[];
+  // With "prune": true the submission is the whole manifest, so extensions and saved tests that are not in it are removed.
+  removed?: { extensions: string[]; tests: string[] };
 }
 
 const LOCK: [number, number] = [2147483000, 4];
@@ -36,13 +42,14 @@ export async function loadExtensions(live: pg.Client): Promise<StoredExtension[]
 }
 
 // Submitted extension files ({"extensions/x.ts": source}) are bundled and validated; they replace stored ones with the same name.
-async function mergeExtensions(stored: StoredExtension[], submitted: unknown, runnerUrl: string | undefined, problems: Problem[]): Promise<{ allExt: StoredExtension[]; incomingExt: StoredExtension[] }> {
+// With prune the submission is the whole manifest: stored extensions that are not in it are removed.
+async function mergeExtensions(stored: StoredExtension[], submitted: unknown, runnerUrl: string | undefined, problems: Problem[], prune = false): Promise<{ allExt: StoredExtension[]; incomingExt: StoredExtension[]; removedExt: string[] }> {
   const files = (submitted as { extensions?: unknown } | undefined)?.extensions;
   const incomingExt: StoredExtension[] = [];
-  if (files === undefined) return { allExt: stored, incomingExt };
+  if (files === undefined) return { allExt: prune ? [] : stored, incomingExt, removedExt: prune ? stored.map((e) => e.name) : [] };
   if (!files || typeof files !== 'object' || Array.isArray(files)) {
     problems.push(problem('manifest_invalid', 'extensions must be an object of file path -> TypeScript source', 'Send "extensions": {"extensions/hello.ts": "<source>"}', { location: { pointer: '/extensions' } }));
-    return { allExt: stored, incomingExt };
+    return { allExt: stored, incomingExt, removedExt: [] };
   }
   for (const [file, source] of Object.entries(files)) {
     const name = /^extensions\/([a-z][a-z0-9_-]*)\.ts$/.exec(file)?.[1];
@@ -56,7 +63,10 @@ async function mergeExtensions(stored: StoredExtension[], submitted: unknown, ru
     if (prepared) incomingExt.push({ name, file, source, bundle: prepared.bundle.code, declaration: prepared.declaration });
   }
   const names = new Set(incomingExt.map((e) => e.name));
-  const allExt = [...stored.filter((e) => !names.has(e.name)), ...incomingExt];
+  const kept = prune ? [] : stored.filter((e) => !names.has(e.name));
+  const submittedNames = new Set(Object.keys(files).map((f) => /^extensions\/([a-z][a-z0-9_-]*)\.ts$/.exec(f)?.[1]).filter((n): n is string => !!n));
+  const removedExt = prune ? stored.filter((e) => !submittedNames.has(e.name)).map((e) => e.name) : [];
+  const allExt = [...kept, ...incomingExt];
   const seen = new Map<string, string>();
   for (const e of allExt) {
     const key = `${e.declaration.method} ${e.declaration.route}`;
@@ -64,7 +74,7 @@ async function mergeExtensions(stored: StoredExtension[], submitted: unknown, ru
     if (other) problems.push(problem('extension_invalid', `${e.file} and ${other} both serve ${key}`, 'Give one of them another route or method', { location: { file: e.file, pointer: '/route' } }));
     else seen.set(key, e.file);
   }
-  return { allExt, incomingExt };
+  return { allExt, incomingExt, removedExt };
 }
 
 const extensionEndpoints = (list: StoredExtension[]): Endpoint[] => list.map((e) => ({ method: e.declaration.method, path: extensionPath(e.declaration), roles: declaredRoles(e.declaration), description: e.declaration.summary, ...(e.declaration.access && Object.keys(e.declaration.access).length ? { access: e.declaration.access } : {}) }) as Endpoint);
@@ -82,8 +92,8 @@ export async function loadTests(live: pg.Client): Promise<SavedTest[]> {
   return (await live.query('SELECT name, spec FROM core.saved_tests ORDER BY name')).rows.map((r) => ({ name: r.name as string, ...(r.spec as object) }) as SavedTest);
 }
 
-// Submitted tests replace stored ones with the same name.
-function mergeTests(stored: SavedTest[], submitted: unknown, problems: Problem[]): { all: SavedTest[]; incoming: SavedTest[] } {
+// Submitted tests replace stored ones with the same name. With prune the submission is the whole manifest.
+function mergeTests(stored: SavedTest[], submitted: unknown, problems: Problem[], prune = false): { all: SavedTest[]; incoming: SavedTest[]; removedTests: string[] } {
   const list = (submitted as { tests?: unknown } | undefined)?.tests;
   const incoming: SavedTest[] = [];
   if (list !== undefined && !Array.isArray(list)) problems.push(problem('manifest_invalid', 'tests must be an array', 'Send "tests": [{"name":"...","steps":[...]}]', { location: { pointer: '/tests' } }));
@@ -94,13 +104,19 @@ function mergeTests(stored: SavedTest[], submitted: unknown, problems: Problem[]
     if (parsed.test) incoming.push(parsed.test);
   });
   const names = new Set(incoming.map((t) => t.name));
-  return { all: [...stored.filter((t) => !names.has(t.name)), ...incoming], incoming };
+  return {
+    all: [...(prune ? [] : stored.filter((t) => !names.has(t.name))), ...incoming], incoming,
+    removedTests: prune ? stored.filter((t) => !names.has(t.name)).map((t) => t.name) : []
+  };
 }
 
-// Submitted models replace the stored ones with the same name; every other stored model is kept as is.
+// Submitted models replace the stored ones with the same name; every other stored model is kept as is, unless the
+// submission is the whole manifest ("prune": true): then a stored model that is missing from it is a drop request,
+// which is refused unless the caller accepts it by name.
 export function planFromSubmission(applied: ModelSpec[], submitted: unknown, accept: string[] = []): ModelPlan {
   const problems: Problem[] = [];
   const list = (submitted as { models?: unknown } | undefined)?.models;
+  const prune = (submitted as { prune?: unknown } | undefined)?.prune === true;
   const incoming: ModelSpec[] = [];
   const sub = submitted as { tests?: unknown; extensions?: unknown } | undefined;
   const hasOther = Array.isArray(sub?.tests) || (!!sub?.extensions && typeof sub.extensions === 'object');
@@ -114,8 +130,8 @@ export function planFromSubmission(applied: ModelSpec[], submitted: unknown, acc
     });
   }
   const names = new Set(incoming.map((m) => m.name));
-  const loaded: LoadedSpec[] = [...applied.filter((a) => !names.has(a.name)), ...incoming].map((spec) => ({ file: `models/${spec.name}.json`, spec }));
-  const plan = planSpecs(loaded, problems, new Map(applied.map((a) => [a.name, a])), accept);
+  const loaded: LoadedSpec[] = [...(prune ? [] : applied.filter((a) => !names.has(a.name))), ...incoming].map((spec) => ({ file: `models/${spec.name}.json`, spec }));
+  const plan = planSpecs(loaded, problems, new Map(applied.map((a) => [a.name, a])), accept, { generate: true });
   return plan;
 }
 
@@ -123,19 +139,35 @@ const summarize = (plan: ModelPlan, only: ModelSpec[]): Pick<AdminResult, 'pendi
   pending: plan.chunks.map((c) => c.model), sql: planSql(plan), endpoints: only.flatMap(endpointsFor)
 });
 
+// Rows that a destructive change touches, so the caller sees what is at risk before applying.
+async function withRows(live: pg.Client, list: Destructive[]): Promise<Destructive[]> {
+  const out: Destructive[] = [];
+  for (const d of list) {
+    const where = d.change === 'drop_field' ? ` WHERE ${qi(d.field as string)} IS NOT NULL` : '';
+    try { out.push({ ...d, rows: Number((await live.query(`SELECT count(*) AS n FROM app.${qi(d.model)}${where}`)).rows[0]?.n ?? 0) }); } catch { out.push(d); }
+  }
+  return out;
+}
+
+const extra = (destructive: Destructive[], removed: { extensions: string[]; tests: string[] }): Pick<AdminResult, 'destructive' | 'removed'> => ({
+  ...(destructive.length ? { destructive } : {}),
+  ...(removed.extensions.length || removed.tests.length ? { removed } : {})
+});
+
 export async function planModels(live: pg.Client, submitted: unknown, accept: string[] = [], runnerUrl?: string): Promise<AdminResult> {
-  const { plan, incomingExt } = await prepare(live, submitted, accept, runnerUrl);
+  const { plan, incomingExt, removed } = await prepare(live, submitted, accept, runnerUrl);
   const result = { ok: plan.problems.length === 0, problems: plan.problems, ...summarize(plan, plan.problems.length ? [] : plan.specs) };
-  return plan.problems.length ? result : { ...result, endpoints: [...result.endpoints, ...extensionEndpoints(incomingExt)] };
+  return plan.problems.length ? result : { ...result, endpoints: [...result.endpoints, ...extensionEndpoints(incomingExt)], ...extra(await withRows(live, plan.destructive), removed) };
 }
 
 async function prepare(live: pg.Client, submitted: unknown, accept: string[], runnerUrl?: string) {
   const applied = await loadApplied(live);
+  const prune = (submitted as { prune?: unknown } | undefined)?.prune === true;
   const plan = planFromSubmission(applied, submitted, accept);
-  const merged = mergeTests(await loadTests(live), submitted, plan.problems);
-  const ext = await mergeExtensions(await loadExtensions(live), submitted, runnerUrl, plan.problems);
+  const merged = mergeTests(await loadTests(live), submitted, plan.problems, prune);
+  const ext = await mergeExtensions(await loadExtensions(live), submitted, runnerUrl, plan.problems, prune);
   for (const e of ext.allExt) plan.problems.push(...validateAccess(e.declaration, plan.specs, e.file));
-  return { applied, plan, ...merged, ...ext };
+  return { applied, plan, ...merged, ...ext, removed: { extensions: ext.removedExt, tests: merged.removedTests } };
 }
 
 // Rebuilds the live state on a scratch database from the stored models, applies the change, then runs the generated
@@ -152,11 +184,11 @@ async function verify(applied: ModelSpec[], plan: ModelPlan, tests: SavedTest[],
 
 export async function checkModels(live: pg.Client, submitted: unknown, accept: string[] = [], runnerUrl?: string): Promise<AdminResult> {
   const started = performance.now();
-  const { applied, plan, all, allExt, incomingExt } = await prepare(live, submitted, accept, runnerUrl);
+  const { applied, plan, all, allExt, incomingExt, removed } = await prepare(live, submitted, accept, runnerUrl);
   if (plan.problems.length) return { ok: false, problems: plan.problems, ...summarize(plan, []) };
   const { problems, tests, clone } = await verify(applied, plan, all, (db) => endpointRunner(runnerUrl, allExt, db));
   const summary = summarize(plan, plan.specs);
-  return { ok: problems.length === 0, problems, ...summary, endpoints: [...summary.endpoints, ...extensionEndpoints(incomingExt)], tests, timings_ms: { clone, total: Math.round(performance.now() - started) } };
+  return { ok: problems.length === 0, problems, ...summary, endpoints: [...summary.endpoints, ...extensionEndpoints(incomingExt)], tests, ...extra(await withRows(live, plan.destructive), removed), timings_ms: { clone, total: Math.round(performance.now() - started) } };
 }
 
 // Check first, then apply to the live database in one transaction. A lock serializes concurrent applies.
@@ -164,19 +196,23 @@ export async function applyModels(live: pg.Client, submitted: unknown, actor: st
   const started = performance.now();
   await live.query('SELECT pg_advisory_lock($1, $2)', LOCK);
   try {
-    const { applied, plan, all, incoming, allExt, incomingExt } = await prepare(live, submitted, accept, runnerUrl);
+    const { applied, plan, all, incoming, allExt, incomingExt, removed } = await prepare(live, submitted, accept, runnerUrl);
     if (plan.problems.length) return { ok: false, problems: plan.problems, ...summarize(plan, []) };
     const { problems, tests, clone } = await verify(applied, plan, all, (db) => endpointRunner(runnerUrl, allExt, db));
     const base = summarize(plan, plan.specs);
-    const summary = { ...base, endpoints: [...base.endpoints, ...extensionEndpoints(incomingExt)] };
+    const destructive = await withRows(live, plan.destructive);
+    const summary = { ...base, endpoints: [...base.endpoints, ...extensionEndpoints(incomingExt)], ...extra(destructive, removed) };
     if (problems.length) return { ok: false, problems, ...summary, tests };
-    if (plan.chunks.length || incoming.length || incomingExt.length) {
+    const removals = removed.extensions.length + removed.tests.length;
+    if (plan.chunks.length || incoming.length || incomingExt.length || removals) {
       try {
         await live.query('BEGIN');
         if (plan.chunks.length) {
           await live.query(plan.chunks.map((c) => c.sql.join('\n')).join('\n'));
           await live.query('INSERT INTO core.model_migrations (models, sql, actor) VALUES ($1, $2, $3)', [plan.chunks.map((c) => c.model), planSql(plan), actor]);
         }
+        if (removed.extensions.length) await live.query('DELETE FROM core.extensions WHERE name = ANY($1)', [removed.extensions]);
+        if (removed.tests.length) await live.query('DELETE FROM core.saved_tests WHERE name = ANY($1)', [removed.tests]);
         for (const { name, ...spec } of incoming) {
           await live.query('INSERT INTO core.saved_tests (name, spec) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET spec = EXCLUDED.spec, updated_at = now()', [name, JSON.stringify(spec)]);
         }
@@ -192,7 +228,7 @@ export async function applyModels(live: pg.Client, submitted: unknown, actor: st
         return { ok: false, problems: [problem('model_sql_failed', (error as Error).message, 'Nothing was changed. Run check to see the failing model', {})], ...summary, tests };
       }
     }
-    return { ok: true, problems: [], ...summary, tests, applied: plan.chunks.length > 0 || incoming.length > 0 || incomingExt.length > 0, timings_ms: { clone, total: Math.round(performance.now() - started) } };
+    return { ok: true, problems: [], ...summary, tests, applied: plan.chunks.length > 0 || incoming.length > 0 || incomingExt.length > 0 || removals > 0, timings_ms: { clone, total: Math.round(performance.now() - started) } };
   } finally {
     await live.query('SELECT pg_advisory_unlock($1, $2)', LOCK);
   }

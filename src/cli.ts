@@ -137,8 +137,11 @@ export async function main(argv: string[]): Promise<number> {
       return 0;
     }
     const mode = (option(args, 'mode') ?? 'check') as 'plan' | 'check' | 'apply';
-    const r = await pushManifest(dir, url, token, mode, args.includes('--force'));
-    print(r, r.ok ? `${mode} ok: ${r.pending.length ? `changes for ${r.pending.join(', ')}` : 'no model changes'}${r.tests ? `, ${r.tests.passed} test(s) passed` : ''}` : r.problems.map(renderProblem).join('\n'));
+    const accept = (option(args, 'accept') ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+    const r = await pushManifest(dir, url, token, mode, args.includes('--force'), accept);
+    const risk = (r.destructive ?? []).map((d) => `\n  destructive: ${d.detail}${d.rows !== undefined ? ` (${d.rows} row(s))` : ''}`).join('');
+    const gone = r.removed ? `\n  removed: ${[...r.removed.extensions.map((e) => `endpoint ${e}`), ...r.removed.tests.map((t) => `test ${t}`)].join(', ')}` : '';
+    print(r, r.ok ? `${mode} ok: ${r.pending.length ? `changes for ${r.pending.join(', ')}` : 'no model changes'}${r.tests ? `, ${r.tests.passed} test(s) passed` : ''}${risk}${gone}` : r.problems.map(renderProblem).join('\n'));
     return r.ok ? 0 : 1;
   }
   if (command === 'try') {
@@ -183,7 +186,7 @@ export async function main(argv: string[]): Promise<number> {
     print(r, r.message);
     return r.ok ? 0 : 1;
   }
-  console.error('Usage: nexus up | down [--wipe] | status | token | init <folder>\n       nexus <plan|generate|check> [--project <dir>] [--json]\n       nexus push|pull <manifest-dir> --url <service> --token <admin token> [--mode plan|check|apply] [--force]\n       nexus try --file extensions/<name>.ts [--input <json> | --input-file <path>] [--as <role>[:<scope>]] --url <service> --token <admin token>');
+  console.error('Usage: nexus up | down [--wipe] | status | token | init <folder>\n       nexus <plan|generate|check> [--project <dir>] [--json]\n       nexus push|pull <manifest-dir> --url <service> --token <admin token> [--mode plan|check|apply] [--accept model,model.field] [--force]\n       nexus try --file extensions/<name>.ts [--input <json> | --input-file <path>] [--as <role>[:<scope>]] --url <service> --token <admin token>');
   return 2;
 }
 

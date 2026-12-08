@@ -155,9 +155,10 @@ export function validateSpec(raw: unknown, file: string, models: Map<string, Mod
     value.forEach((cols, i) => {
       if (!Array.isArray(cols) || !cols.length) { bad(`/${list}/${i}`, 'must be a non-empty list of field names', 'Example: ["title"]'); return; }
       for (const col of cols) {
-        if (!fieldNames.includes(String(col))) {
+        // nexus_user_id (the creator, set by Nexus) is valid here, e.g. one row per user and parent: [["todo", "nexus_user_id"]]
+        if (col !== 'nexus_user_id' && !fieldNames.includes(String(col))) {
           const s = didYouMean(String(col), fieldNames);
-          bad(`/${list}/${i}`, `unknown field "${String(col)}"`, s ? `Did you mean "${s}"?` : `Fields: ${fieldNames.join(', ')}`, s);
+          bad(`/${list}/${i}`, `unknown field "${String(col)}"`, s ? `Did you mean "${s}"?` : `Fields: ${[...fieldNames, 'nexus_user_id'].join(', ')}`, s);
         }
       }
     });

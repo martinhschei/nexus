@@ -63,9 +63,9 @@ function translateInner(error: unknown, specs: ModelSpec[], model?: string): Pro
     }
     case '23505': {
       const fields = (e.constraint ? idx.unique.get(e.constraint) : undefined) ?? [];
-      const label = fields.join(', ') || 'the unique field(s)';
-      return problem('conflict', `A row with the same ${label} already exists${where}`, `Use a different value for ${label}, or PATCH the existing row`, {
-        errors: fields.map((field) => ({ field, rule: 'unique', message: `${field} must be unique`, hint: `Use a different ${field}` }))
+      const label = fields.map((f) => (f === 'nexus_user_id' ? 'calling user' : f)).join(', ') || 'the unique field(s)';
+      return problem('conflict', `A row with the same ${label} already exists${where}`, fields.includes('nexus_user_id') ? 'This caller already has such a row: PATCH the existing row instead of creating another' : `Use a different value for ${label}, or PATCH the existing row`, {
+        errors: fields.filter((f) => f !== 'nexus_user_id').map((field) => ({ field, rule: 'unique', message: `${field} must be unique`, hint: `Use a different ${field}` }))
       });
     }
     case '23503': {

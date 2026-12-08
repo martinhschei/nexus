@@ -18,7 +18,7 @@ export function ident(...parts: string[]): string {
 export const isTenant = (spec: ModelSpec): boolean => (spec.tenancy ?? 'tenant') === 'tenant';
 export const fieldColumns = (spec: ModelSpec): string[] => Object.keys(spec.fields);
 
-function columnType(f: FieldSpec): string {
+export function columnType(f: FieldSpec): string {
   if (f.ref === USER_REF) return 'uuid';
   if (f.ref !== undefined) return 'bigint';
   switch (f.type) {
@@ -67,10 +67,12 @@ export function columnDef(f: FieldSpec, field: string): string {
   return def;
 }
 
+export const foreignKeyName = (table: string, field: string): string => ident(table, field, 'fkey');
+
 function foreignKey(spec: ModelSpec, field: string, f: FieldSpec, lookup: Lookup): string {
   const table = spec.name;
   const action = (f.onDelete ?? 'restrict').toUpperCase();
-  const name = ident(table, field, 'fkey');
+  const name = foreignKeyName(table, field);
   if (f.ref === USER_REF) {
     // Composite key: a row can only point at a user of its own tenant.
     const onDelete = action === 'SET NULL' ? `SET NULL (${qi(field)})` : action;
@@ -85,6 +87,8 @@ function foreignKey(spec: ModelSpec, field: string, f: FieldSpec, lookup: Lookup
   }
   return `CONSTRAINT ${qi(name)} FOREIGN KEY (${qi(field)}) REFERENCES ${targetTable} (id) ON DELETE ${action}`;
 }
+
+export const foreignKeySql = (spec: ModelSpec, field: string, lookup: Lookup): string => `ALTER TABLE app.${qi(spec.name)} ADD ${foreignKey(spec, field, spec.fields[field] as FieldSpec, lookup)};`;
 
 export function constraintSql(spec: ModelSpec, field: string, lookup: Lookup): string[] {
   const f = spec.fields[field] as FieldSpec;

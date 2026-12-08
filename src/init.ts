@@ -67,6 +67,9 @@ The CLI finds the service from \`.nexus.json\` and gets a development token itse
 ## Query the data API before writing any endpoint
 Every model already has list, get, create, update and delete with filters, sorting, paging, column selection and embedded related rows, for example \`GET /api/v1/data/todo?select=*,todo_read(*)&order=created_at.desc\`. The database limits rows to the tenant and the model's \`access\` rules. Try the query with \`POST /api/v1/try\`, then save it as a test in \`tests/\`. Write an extension only for what a query cannot express (computation, several writes that must succeed together, other systems), and say why in its \`description\`.
 
+## Removing and destructive changes
+\`nexus push\` sends the whole folder, so an endpoint or saved test you delete from the folder is removed from the service. Removing a field or model, making a field required, adding a unique or check, or changing a type can lose or reject data: Nexus refuses it and says what to accept. STOP and ask the user first, show them the plan (SQL and rows at risk), and only after they confirm run \`nexus push . --mode apply --accept <model or model.field>\`. Loosening (required to optional, dropping a unique) needs no accept. \`unique\` and \`indexes\` may include \`nexus_user_id\` (one row per user).
+
 ## Reading errors
 Every problem has \`code\`, \`detail\`, \`hint\` (the exact change to make) and often \`suggestion\` (did you mean) and \`location\` (file and pointer). Follow the hint, then run the loop again.
 

@@ -37,7 +37,7 @@ function differing(local: Record<string, string>, remote: Record<string, string>
   return [...paths].filter((p) => norm(local[p]) !== norm(remote[p])).sort();
 }
 
-export async function pushManifest(dir: string, url: string, token: string, mode: 'plan' | 'check' | 'apply', force = false): Promise<AdminResult> {
+export async function pushManifest(dir: string, url: string, token: string, mode: 'plan' | 'check' | 'apply', force = false, accept: string[] = []): Promise<AdminResult> {
   const manifest = await loadManifest(dir);
   const fail = (problems: Problem[]): AdminResult => ({ ok: false, problems, pending: [], sql: '', endpoints: [] });
   if (manifest.problems.length) return fail(manifest.problems);
@@ -55,7 +55,7 @@ export async function pushManifest(dir: string, url: string, token: string, mode
     }
   }
 
-  const body = JSON.stringify({ models: manifest.models.map((m) => m.spec), tests: manifest.tests, extensions: manifest.extensions });
+  const body = JSON.stringify({ models: manifest.models.map((m) => m.spec), tests: manifest.tests, extensions: manifest.extensions, prune: true, ...(accept.length ? { accept } : {}) });
   const res = await fetch(`${base(url)}/api/v1/admin/${mode}`, { method: 'POST', headers: headers(token), body });
   const data = await res.json() as AdminResult | Problem;
   const result = 'ok' in data ? data : fail([data]);

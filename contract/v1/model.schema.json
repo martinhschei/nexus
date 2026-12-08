@@ -17,8 +17,8 @@
       "propertyNames": { "pattern": "^[a-z][a-z0-9_]{0,23}$" },
       "additionalProperties": { "$ref": "#/definitions/field" }
     },
-    "unique": { "type": "array", "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 } },
-    "indexes": { "type": "array", "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 } },
+    "unique": { "type": "array", "description": "Field names may include nexus_user_id (one row per user).", "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 } },
+    "indexes": { "type": "array", "description": "Field names may include nexus_user_id.", "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 } },
     "access": {
       "type": "object",
       "additionalProperties": false,

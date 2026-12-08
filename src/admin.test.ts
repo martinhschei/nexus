@@ -47,6 +47,53 @@ test('admin: changing a stored model is checked against the replayed live state'
   });
 });
 
+test('admin: destructive changes are refused until accepted by name; loosening needs no accept', async () => {
+  await withScratch([], async ({ client }) => {
+    const tier = customer({ tier: { type: 'enum', values: ['free', 'pro'], default: 'free', description: 'Tier' } });
+    await applyModels(client, { models: [tier, invoice] }, 'admin:test');
+
+    const refused = await applyModels(client, { models: [customer(), invoice] }, 'admin:test');
+    assert.equal(refused.ok, false);
+    assert.ok(refused.problems[0]?.hint?.includes('"customer.tier"'), JSON.stringify(refused.problems));
+
+    const accepted = await applyModels(client, { models: [customer(), invoice] }, 'admin:test', ['customer.tier']);
+    assert.ok(accepted.ok && accepted.applied, JSON.stringify(accepted.problems));
+    assert.equal(accepted.destructive?.[0]?.change, 'drop_field');
+    assert.equal((await client.query(`SELECT 1 FROM information_schema.columns WHERE table_schema = 'app' AND table_name = 'customer' AND column_name = 'tier'`)).rowCount, 0);
+
+    const loose = customer({ name: { type: 'text', description: 'Name', examples: ['Acme'] } });
+    const loosened = await applyModels(client, { models: [loose, invoice] }, 'admin:test');
+    assert.ok(loosened.ok && loosened.applied, JSON.stringify(loosened.problems));
+
+    const tight = await applyModels(client, { models: [customer(), invoice] }, 'admin:test');
+    assert.equal(tight.ok, false, 'optional to required needs accept');
+    const tightened = await applyModels(client, { models: [customer(), invoice] }, 'admin:test', ['customer.name']);
+    assert.ok(tightened.ok, JSON.stringify(tightened.problems));
+  });
+});
+
+test('admin: prune drops a model only when accepted, and removes saved tests missing from the manifest', async () => {
+  await withScratch([], async ({ client }) => {
+    const other = { name: 'note', description: 'A note', fields: { body: { type: 'text', description: 'Body', required: true, examples: ['hi'] } } };
+    await applyModels(client, { models: [customer(), other] }, 'admin:test');
+    const refused = await applyModels(client, { models: [customer()], prune: true }, 'admin:test');
+    assert.equal(refused.ok, false);
+    assert.ok(refused.problems[0]?.hint?.includes('"note"'));
+    const done = await applyModels(client, { models: [customer()], prune: true }, 'admin:test', ['note']);
+    assert.ok(done.ok && done.applied, JSON.stringify(done.problems));
+    assert.equal((await client.query(`SELECT to_regclass('app.note') AS t`)).rows[0].t, null);
+    assert.equal((await client.query(`SELECT count(*)::int AS n FROM core.models WHERE name = 'note'`)).rows[0].n, 0);
+  });
+});
+
+test('admin: unique and indexes may use nexus_user_id (one row per user)', async () => {
+  await withScratch([], async ({ client }) => {
+    const receipt = { name: 'receipt', description: 'A read receipt', fields: { todo: { ref: 'customer', description: 'Todo', required: true } }, unique: [['todo', 'nexus_user_id']], indexes: [['nexus_user_id']] };
+    const applied = await applyModels(client, { models: [customer(), receipt] }, 'admin:test');
+    assert.ok(applied.ok && applied.applied, JSON.stringify(applied.problems));
+  });
+});
+
 test('admin: invalid submissions return hinted problems and change nothing', async () => {
   await withScratch([], async ({ client }) => {
     const wrongShape = await planModels(client, { nope: 1 });
