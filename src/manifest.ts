@@ -6,7 +6,7 @@ import type pg from 'pg';
 import { problem, type Problem } from './problem.js';
 import { translatePgError } from './translate.js';
 import { loadSpecs, canonical, type LoadedSpec, type ModelSpec } from './models/spec.js';
-import { attempt, type Role } from './models/tests.js';
+import { attempt, identity, type Role } from './models/tests.js';
 import { qi } from './models/compile.js';
 
 // A Nexus manifest is a directory (or a map of path -> content) that together with the Nexus framework is a
@@ -18,8 +18,8 @@ export const MANIFEST_FILE = 'nexus.manifest.json';
 const ROLES: Role[] = ['web_user', 'integration', 'service'];
 
 export interface ManifestMeta { name: string; contract: number; framework?: string }
-export interface SavedStep { method: string; model?: string; endpoint?: string; input?: unknown; query?: string; body?: Record<string, unknown>; as?: { role?: string; scope?: string }; save?: string; expect?: { ok?: boolean; code?: string; field?: string; rows?: number; body?: unknown } }
-export interface SavedTest { name: string; description?: string; as?: { role?: string; scope?: string }; steps: SavedStep[] }
+export interface SavedStep { method: string; model?: string; endpoint?: string; input?: unknown; query?: string; body?: Record<string, unknown>; as?: { role?: string; scope?: string; user?: string }; save?: string; expect?: { ok?: boolean; code?: string; field?: string; rows?: number; body?: unknown } }
+export interface SavedTest { name: string; description?: string; as?: { role?: string; scope?: string; user?: string }; steps: SavedStep[] }
 export interface Manifest { meta: ManifestMeta; models: LoadedSpec[]; tests: SavedTest[]; extensions: Record<string, string>; problems: Problem[] }
 
 // Runs a saved endpoint step; supplied by the caller because it needs the runner and the bundled extensions.
@@ -122,6 +122,12 @@ export async function runSavedTests(client: pg.Client, specs: ModelSpec[], tests
     const saved = new Map<string, Record<string, unknown>>();
     await client.query('BEGIN');
     try {
+      // Named users of a tenant: use "as": {"user": "bob"} on a step, and "$user_bob" (his id) in bodies and queries.
+      for (const step of test.steps) {
+        const user = step.as?.user ?? test.as?.user;
+        const urole = (step.as?.role ?? test.as?.role ?? 'web_user') as Role;
+        if (user && urole !== 'service') saved.set(`user_${user}`, { id: (await identity(client, urole, step.as?.scope ?? test.as?.scope ?? 'sandbox', user)).sub });
+      }
       for (const [i, step] of test.steps.entries()) {
         const role = (step.as?.role ?? test.as?.role ?? 'web_user') as Role;
         const scope = role === 'service' ? null : step.as?.scope ?? test.as?.scope ?? 'sandbox';
@@ -165,7 +171,7 @@ export async function runSavedTests(client: pg.Client, specs: ModelSpec[], tests
             : step.method === 'DELETE' ? `DELETE FROM ${view}${f.where}`
               : `UPDATE ${view} SET ${cols.map((c, n) => `${qi(c)} = $${offset + n + 1}`).join(', ')}${f.where}`;
         const params = step.method === 'POST' ? vals : step.method === 'GET' || step.method === 'DELETE' ? f.params : [...f.params, ...vals];
-        const result = await attempt(client, role, scope, sql, params);
+        const result = await attempt(client, role, scope, sql, params, step.as?.user ?? test.as?.user);
         const expect = step.expect ?? {};
         actual = result.error ? { ok: false, ...(() => { const q = translatePgError(result.error, specs, step.model); return { code: q.code, errors: q.errors?.map((e) => e.field) }; })() } : { ok: true, rows: result.rowCount };
         const wantOk = expect.ok ?? true;
@@ -221,5 +227,7 @@ function resolveRefs<T>(value: T, saved: Map<string, Record<string, unknown>>): 
     return v;
   };
   const out = walk(value) as T;
+  const q = out as unknown as { query?: unknown };
+  if (q && typeof q === 'object' && typeof q.query === 'string') q.query = swap(q.query);
   return missing ? { value: out, missing } : { value: out };
 }

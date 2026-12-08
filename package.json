@@ -13,6 +13,7 @@
     "stack:logs": "docker compose --env-file config/stack.env logs -f"
   },
   "dependencies": {
+    "@libpg-query/parser": "^18.0.0",
     "ajv": "^8.20.0",
     "esbuild": "^0.28.2",
     "pg": "^8.13.3",

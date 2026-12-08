@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { DEFAULT_WRITE, compileCondition } from './access.js';
 import { USER_REF, normalize, type FieldSpec, type ModelSpec } from './spec.js';
 
 // Spec -> SQL. Tables live in schema `app` (never exposed); the REST surface is the view `api.<name>`.
@@ -104,9 +105,41 @@ export function indexSql(spec: ModelSpec, cols: string[]): string {
   return `CREATE INDEX ${qi(indexName(spec.name, cols))} ON app.${qi(spec.name)} (${list});`;
 }
 
-export function viewSql(spec: ModelSpec): string[] {
+function rule(spec: ModelSpec, text: string, lookup: Lookup): string {
+  const result = compileCondition(text, spec, lookup, []);
+  if (!result.sql) throw new Error(`invalid access rule on ${spec.name}: ${result.issues.map((i) => i.detail).join('; ')}`);
+  return result.sql;
+}
+
+// Row-level write rule: checked by triggers on the table, so it holds for every path that reaches it.
+export function accessSql(spec: ModelSpec, lookup: Lookup): string[] {
+  if (!spec.access) return [];
+  const t = `app.${qi(spec.name)}`;
+  const fn = `app.${qi(ident(spec.name, 'access'))}`;
+  const write = rule(spec, spec.access.write ?? DEFAULT_WRITE, lookup);
+  return [
+    `CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $nexus$
+DECLARE rid bigint;
+BEGIN
+  IF authz.is_service() THEN RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END; END IF;
+  IF TG_OP = 'DELETE' OR TG_WHEN = 'BEFORE' THEN rid := OLD.id; ELSE rid := NEW.id; END IF;
+  IF NOT EXISTS (SELECT 1 FROM ${t} AS ${qi(spec.name)} WHERE ${qi(spec.name)}.id = rid AND (${write})) THEN
+    RAISE EXCEPTION 'access rule for ${spec.name} denies this change' USING ERRCODE = '42501', HINT = 'The model rule access.write is not satisfied for this row by the calling user';
+  END IF;
+  RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+END $nexus$;`,
+    `REVOKE ALL ON FUNCTION ${fn}() FROM PUBLIC;`,
+    `CREATE TRIGGER nexus_access_before BEFORE UPDATE OR DELETE ON ${t} FOR EACH ROW EXECUTE FUNCTION ${fn}();`,
+    `CREATE TRIGGER nexus_access_after AFTER INSERT OR UPDATE ON ${t} FOR EACH ROW EXECUTE FUNCTION ${fn}();`
+  ];
+}
+
+export const dropAccessSql = (spec: ModelSpec): string => `DROP FUNCTION IF EXISTS app.${qi(ident(spec.name, 'access'))}() CASCADE;`;
+
+export function viewSql(spec: ModelSpec, lookup: Lookup): string[] {
   const cols = ['id', ...(isTenant(spec) ? ['nexus_tenant_id'] : []), 'nexus_user_id', 'external_id', ...fieldColumns(spec), 'created_at', 'updated_at'].map(qi).join(', ');
-  const where = isTenant(spec) ? ' WHERE authz.tenant_visible(nexus_tenant_id)' : '';
+  const read = spec.access?.read ? ` AND (authz.is_service() OR (${rule(spec, spec.access.read, lookup)}))` : '';
+  const where = isTenant(spec) ? ` WHERE authz.tenant_visible(nexus_tenant_id)${read}` : '';
   const v = `api.${qi(spec.name)}`;
   const out = [`CREATE VIEW ${v} WITH (security_barrier = true) AS SELECT ${cols} FROM app.${qi(spec.name)}${where} WITH CHECK OPTION;`];
   if (isTenant(spec)) out.push(`ALTER VIEW ${v} ALTER COLUMN nexus_tenant_id SET DEFAULT authz.current_tenant();`);
@@ -152,7 +185,13 @@ export function registrySql(spec: ModelSpec): string[] {
 }
 
 // Everything needed for a new model. The trailing NOTIFY makes PostgREST reload its schema cache on commit.
+// Split in two so that models whose access rules read each other can create all tables before any view.
 export function createSql(input: ModelSpec, lookup: Lookup): string[] {
+  const parts = createParts(input, lookup);
+  return [...parts.tables, ...parts.views];
+}
+
+export function createParts(input: ModelSpec, lookup: Lookup): { tables: string[]; views: string[] } {
   const spec = normalize(input);
   const t = `app.${qi(spec.name)}`;
   const defs = [
@@ -174,7 +213,7 @@ export function createSql(input: ModelSpec, lookup: Lookup): string[] {
   for (const cols of spec.indexes ?? []) out.push(indexSql(spec, cols));
   out.push(`CREATE TRIGGER ${qi(ident(spec.name, 'touch'))} BEFORE UPDATE ON ${t} FOR EACH ROW EXECUTE FUNCTION core.touch_updated_at();`);
   out.push(`CREATE TRIGGER nexus_audit AFTER INSERT OR UPDATE OR DELETE ON ${t} FOR EACH ROW EXECUTE FUNCTION audit.log_change();`);
-  out.push(...viewSql(spec), ...commentSql(spec).filter((s) => s.startsWith('COMMENT ON TABLE') || s.includes(` ON COLUMN app.`)), ...registrySql(spec));
-  out.push(`NOTIFY pgrst, 'reload schema';`);
-  return out;
+  out.push(...accessSql(spec, lookup));
+  const views = [...viewSql(spec, lookup), ...commentSql(spec).filter((s) => s.startsWith('COMMENT ON TABLE') || s.includes(` ON COLUMN app.`)), ...registrySql(spec), `NOTIFY pgrst, 'reload schema';`];
+  return { tables: out, views };
 }

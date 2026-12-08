@@ -18,7 +18,16 @@
       "additionalProperties": { "$ref": "#/definitions/field" }
     },
     "unique": { "type": "array", "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 } },
-    "indexes": { "type": "array", "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 } }
+    "indexes": { "type": "array", "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 } },
+    "access": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Row-level rules for tenant models: plain SQL conditions over one row; $caller is the requesting user's id. Default (no access): every user of the tenant sees and changes all rows. If access is present and write is omitted, write is: nexus_user_id = $caller.",
+      "properties": {
+        "read": { "type": "string", "examples": ["nexus_user_id = $caller"] },
+        "write": { "type": "string", "examples": ["nexus_user_id = $caller"] }
+      }
+    }
   },
   "definitions": {
     "field": {

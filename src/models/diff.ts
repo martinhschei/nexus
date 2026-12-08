@@ -1,5 +1,5 @@
 import { problem, type Problem } from '../problem.js';
-import { checks, columnDef, commentSql, constraintSql, indexName, indexSql, qi, registrySql, uniqueName, uniqueSql, viewSql, type Lookup } from './compile.js';
+import { checks, columnDef, commentSql, constraintSql, indexName, indexSql, qi, registrySql, uniqueName, uniqueSql, viewSql, accessSql, dropAccessSql, type Lookup } from './compile.js';
 import { normalize, type FieldSpec, type ModelSpec } from './spec.js';
 
 // Generated changes are limited to ones that cannot lose or rewrite data. Everything else is refused with
@@ -58,7 +58,12 @@ export function diffModel(beforeRaw: ModelSpec, afterRaw: ModelSpec, lookup: Loo
   }
 
   if (problems.length) return { sql: [], problems };
-  if (viewChanged) sql.push(`DROP VIEW api.${qi(name)};`, ...viewSql(after));
+  if (!same(before.access ?? null, after.access ?? null)) {
+    if (before.access) sql.push(dropAccessSql(before));
+    viewChanged = true;
+    sql.push(...accessSql(after, lookup));
+  }
+  if (viewChanged) sql.push(`DROP VIEW api.${qi(name)};`, ...viewSql(after, lookup));
   else if (!same(before, after)) sql.push(...commentSql(after));
   if (!same(before, after)) sql.push(...registrySql(after), `NOTIFY pgrst, 'reload schema';`);
   return { sql, problems };

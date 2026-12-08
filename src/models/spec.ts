@@ -1,3 +1,4 @@
+import { ACCESS_KEYS, compileCondition } from './access.js';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { didYouMean, problem, type Problem } from '../problem.js';
@@ -46,9 +47,10 @@ export interface ModelSpec {
   fields: Record<string, FieldSpec>;
   unique?: string[][];
   indexes?: string[][];
+  access?: { read?: string; write?: string };
 }
 
-const SPEC_KEYS = ['$schema', 'name', 'description', 'tenancy', 'classification', 'fields', 'unique', 'indexes'];
+const SPEC_KEYS = ['$schema', 'name', 'description', 'tenancy', 'classification', 'fields', 'unique', 'indexes', 'access'];
 const FIELD_KEYS = ['type', 'ref', 'onDelete', 'description', 'required', 'default', 'unique', 'values', 'min', 'max', 'minLength', 'maxLength', 'pattern', 'precision', 'scale', 'classification', 'examples', 'unit'];
 const IDENT = /^[a-z][a-z0-9_]{0,23}$/;
 const RULE_TYPES: Record<string, FieldType[]> = {
@@ -75,7 +77,8 @@ export function normalize(spec: ModelSpec): ModelSpec {
     classification: spec.classification ?? 'internal',
     fields,
     ...(spec.unique?.length ? { unique: spec.unique } : {}),
-    ...(spec.indexes?.length ? { indexes: spec.indexes } : {})
+    ...(spec.indexes?.length ? { indexes: spec.indexes } : {}),
+    ...(spec.access && (spec.access.read || spec.access.write) ? { access: spec.access } : {})
   };
 }
 
@@ -159,7 +162,29 @@ export function validateSpec(raw: unknown, file: string, models: Map<string, Mod
       }
     });
   }
+  if (spec.access !== undefined) validateAccess(spec, fieldNames, models, bad);
   return out;
+}
+
+function validateAccess(spec: Record<string, unknown>, fieldNames: string[], models: Map<string, ModelSpec>, bad: Bad): void {
+  const access = spec.access;
+  if (!access || typeof access !== 'object' || Array.isArray(access)) { bad('/access', 'must be an object', 'Example: { "read": "nexus_user_id = $caller" }'); return; }
+  if (spec.tenancy === 'global') { bad('/access', 'global models cannot have access rules', 'Access rules limit rows within a tenant; global reference data is shared'); return; }
+  for (const key of Object.keys(access)) {
+    if (!(ACCESS_KEYS as readonly string[]).includes(key)) {
+      const s = didYouMean(key, [...ACCESS_KEYS]);
+      bad(`/access/${key}`, `unknown key "${key}"`, s ? `Did you mean "${s}"?` : 'Use "read" and "write"', s);
+    }
+  }
+  if (typeof spec.name !== 'string' || !fieldNames.length) return;
+  const own = spec as unknown as ModelSpec;
+  const names = [...models.keys()];
+  for (const key of ACCESS_KEYS) {
+    const rule = (access as Record<string, unknown>)[key];
+    if (rule === undefined) continue;
+    const result = compileCondition(rule as string, own, (n) => (n === own.name ? own : models.get(n)), names);
+    for (const issue of result.issues) bad(`/access/${key}`, issue.detail, issue.hint, issue.suggestion);
+  }
 }
 
 function validateField(fname: string, raw: unknown, spec: Record<string, unknown>, models: Map<string, ModelSpec>, bad: Bad): void {

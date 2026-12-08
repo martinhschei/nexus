@@ -12,19 +12,19 @@ export interface Outcome { rows: Array<Record<string, unknown>>; rowCount: numbe
 
 // Tests and saved tests name tenants by a plain key; this creates the tenant and a user for that key (as the
 // superuser, before the role switch) so the request carries real Nexus ids.
-export async function identity(client: pg.Client, role: Role, scope: string | null): Promise<{ sub: string; nexus_tenant_id?: string }> {
+export async function identity(client: pg.Client, role: Role, scope: string | null, user?: string): Promise<{ sub: string; nexus_tenant_id?: string }> {
   let tenant: string | undefined;
   if (scope) {
     tenant = (await client.query(`INSERT INTO core.tenants (provider, external_key) VALUES ('test', $1) ON CONFLICT (provider, external_key) DO UPDATE SET external_key = EXCLUDED.external_key RETURNING id`, [scope])).rows[0].id as string;
   }
-  const sub = (await client.query(`INSERT INTO core.users (provider, sub, tenant_id) VALUES ('test', $1, $2) ON CONFLICT (provider, sub) DO UPDATE SET tenant_id = EXCLUDED.tenant_id RETURNING id`, [`${role}:${scope ?? '-'}`, tenant ?? null])).rows[0].id as string;
+  const sub = (await client.query(`INSERT INTO core.users (provider, sub, tenant_id) VALUES ('test', $1, $2) ON CONFLICT (provider, sub) DO UPDATE SET tenant_id = EXCLUDED.tenant_id RETURNING id`, [`${role}:${scope ?? '-'}${user ? `:${user}` : ''}`, tenant ?? null])).rows[0].id as string;
   return { sub, ...(tenant ? { nexus_tenant_id: tenant } : {}) };
 }
 
-export async function attempt(client: pg.Client, role: Role, scope: string | null, sql: string, params: unknown[] = []): Promise<Outcome> {
+export async function attempt(client: pg.Client, role: Role, scope: string | null, sql: string, params: unknown[] = [], user?: string): Promise<Outcome> {
   await client.query('SAVEPOINT t');
   try {
-    const who = await identity(client, role, scope);
+    const who = await identity(client, role, scope, user);
     await client.query(`SET LOCAL ROLE ${role}`);
     await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ role, ...who })]);
     const result = await client.query(sql, params);

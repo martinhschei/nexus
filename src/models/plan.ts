@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { problem, type Problem } from '../problem.js';
-import { createSql, fieldColumns, isTenant, type Lookup } from './compile.js';
+import { createParts, createSql, fieldColumns, isTenant, type Lookup } from './compile.js';
 import { diffModel } from './diff.js';
 import { canonical, loadSpecs, normalize, validateSpecs, type LoadedSpec, type ModelSpec } from './spec.js';
 
@@ -83,12 +83,19 @@ export function planSpecs(loadedSpecs: LoadedSpec[], loadProblems: Problem[], sn
   for (const name of accept) {
     if (!byName.has(name) && !snapshots.has(name)) plan.problems.push(problem('spec_invalid', `--accept ${name}: no models/${name}.json and no snapshot`, 'Pass the name of an existing model'));
   }
-  for (const spec of ordered(plan.specs)) {
+  const order = ordered(plan.specs);
+  const viewsLater: ModelChunk[] = [];
+  const hasAccess = order.some((s) => !snapshots.has(s.name) && byName.get(s.name)?.access);
+  for (const spec of order) {
     const next = byName.get(spec.name) as ModelSpec;
     const before = snapshots.get(spec.name);
     if (accept.includes(spec.name)) { plan.snapshots.set(spec.name, next); plan.notes.push(`${spec.name}: spec recorded as applied (no SQL)`); continue; }
     if (!before) {
-      plan.chunks.push({ model: spec.name, kind: 'new', sql: createSql(next, lookup) });
+      if (hasAccess) {
+        const parts = createParts(next, lookup);
+        plan.chunks.push({ model: spec.name, kind: 'new', sql: parts.tables });
+        viewsLater.push({ model: spec.name, kind: 'new', sql: parts.views });
+      } else plan.chunks.push({ model: spec.name, kind: 'new', sql: createSql(next, lookup) });
       plan.snapshots.set(spec.name, next);
       continue;
     }
@@ -97,6 +104,7 @@ export function planSpecs(loadedSpecs: LoadedSpec[], loadProblems: Problem[], sn
     plan.problems.push(...change.problems);
     if (change.sql.length) { plan.chunks.push({ model: spec.name, kind: 'changed', sql: change.sql }); plan.snapshots.set(spec.name, next); }
   }
+  plan.chunks.push(...viewsLater);
   for (const name of snapshots.keys()) {
     if (byName.has(name)) continue;
     if (accept.includes(name)) { plan.snapshots.set(name, null); plan.notes.push(`${name}: snapshot removed`); continue; }
@@ -109,7 +117,10 @@ export function planSpecs(loadedSpecs: LoadedSpec[], loadProblems: Problem[], sn
 // Models in dependency order, as SQL that creates them from scratch: the current state of a database.
 export const createAll = (specs: ModelSpec[]): string[] => {
   const byName = new Map(specs.map((s) => [s.name, normalize(s)]));
-  return ordered([...byName.values()]).flatMap((s) => createSql(s, (n) => byName.get(n)));
+  const all = ordered([...byName.values()]);
+  const lookup = (n: string) => byName.get(n);
+  const parts = all.map((s) => createParts(s, lookup));
+  return [...parts.flatMap((p) => p.tables), ...parts.flatMap((p) => p.views)];
 };
 
 export const planSql = (plan: ModelPlan): string => plan.chunks.map((c) => `-- ${c.model} (${c.kind})\n${c.sql.join('\n')}\n`).join('\n');
