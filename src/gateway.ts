@@ -242,13 +242,20 @@ export function createGateway(options: GatewayOptions): http.Server {
     if (!METHODS.includes(method)) return fail(problem('validation_failed', `Method ${method} is not supported`, `Use one of: ${METHODS.join(', ')}`));
     // Return the written row by default so an agent sees what was stored.
     if ((method === 'POST' || method === 'PATCH') && !headers.prefer) headers.prefer = 'return=representation';
-    const upstream = await fetch(`${options.postgrestUrl}/${model}${search}`, {
+    const send = () => fetch(`${options.postgrestUrl}/${model}${search}`, {
       method, headers, ...(body.length ? { body: new Uint8Array(body) } : {})
     });
+    let upstream = await send();
+    // Right after a model change PostgREST answers 404 with an empty body until its schema cache reloads. Nothing ran, so retrying is safe.
+    for (let attempt = 0; attempt < 6 && upstream.status === 404 && (await upstream.clone().text()).trim() === '{}'; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      upstream = await send();
+    }
     const text = await upstream.text();
     if (upstream.status >= 400) {
       let parsed: { code?: string; message?: string; details?: string } = {};
       try { parsed = JSON.parse(text); } catch { /* non-JSON upstream error */ }
+      if (upstream.status === 404 && !parsed.code) return fail({ ...problem('database_unavailable', 'The model was just changed and the data service is still reloading', 'Retry in a second'), status: 503 });
       return fail(fromPostgrest(upstream.status, parsed, known, model, ctx));
     }
     const out: Record<string, string> = {};
