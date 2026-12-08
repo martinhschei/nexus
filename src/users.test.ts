@@ -49,7 +49,11 @@ describe('Nexus users', () => {
       const dev = await auth.authenticate(token);
       assert.match(dev.user?.id ?? '', /^[0-9a-f-]{36}$/);
       assert.deepEqual(dev.user?.external, { provider: 'dev', sub: 'dev-1', tenant: 's' });
-      await client.query("UPDATE core.users SET disabled_at = now() WHERE provider = 'dev'");
+      // The same dev sub in another tenant is a separate user; nobody is moved between tenants.
+      const moved = await auth.authenticate(`Bearer ${signJwt({ sub: 'dev-1', role: 'web_user', scope_identifier: 's2' }, SECRET)}`);
+      assert.notEqual(moved.user?.id, dev.user?.id);
+      assert.notEqual(moved.user?.tenantId, dev.user?.tenantId);
+      await client.query("UPDATE core.users SET disabled_at = now() WHERE provider = 'dev' AND sub = 'dev-1'");
       clock += 20_000;
       assert.equal((await auth.authenticate(token)).problem?.status, 403);
     });

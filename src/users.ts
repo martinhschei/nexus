@@ -5,8 +5,9 @@ type Query = (sql: string, params: unknown[]) => Promise<Array<Record<string, un
 const COLUMNS = `u.id, u.disabled_at IS NOT NULL AS disabled, u.tenant_id`;
 
 // Writes the tenant (if the token names one) and the user in one statement. A user belongs to one tenant: the first
-// one seen is kept, and a token naming another tenant is flagged as a mismatch. Development users may move freely
-// so one dev sub can be tried in several tenants.
+// one seen is kept, and a token naming another tenant is flagged as a mismatch. A development token naming another
+// tenant becomes a separate user (sub@tenant), so one dev sub can be tried in several tenants without moving users
+// that rows already reference.
 const UPSERT = `
 WITH t AS (
   INSERT INTO core.tenants (provider, external_key) SELECT $1::text, $5::text WHERE $5::text IS NOT NULL
@@ -16,7 +17,7 @@ WITH t AS (
   INSERT INTO core.users (provider, sub, email, name, tenant_id) VALUES ($1, $2, $3, $4, (SELECT id FROM t))
   ON CONFLICT (provider, sub) DO UPDATE SET last_seen_at = now(),
     email = COALESCE(EXCLUDED.email, core.users.email), name = COALESCE(EXCLUDED.name, core.users.name),
-    tenant_id = CASE WHEN core.users.provider = 'dev' THEN EXCLUDED.tenant_id ELSE COALESCE(core.users.tenant_id, EXCLUDED.tenant_id) END
+    tenant_id = COALESCE(core.users.tenant_id, EXCLUDED.tenant_id)
   RETURNING id, disabled_at, tenant_id
 )
 SELECT u.id, u.disabled_at IS NOT NULL AS disabled, u.tenant_id,
@@ -44,7 +45,10 @@ export function createUserResolver(query: Query, now: () => number = Date.now): 
     const rows = stale
       ? await query(UPSERT, [identity.provider, identity.sub, identity.email ?? null, identity.name ?? null, identity.tenant ?? null])
       : await query(LOOKUP, [identity.provider, identity.sub, identity.tenant ?? null]);
-    const row = rows[0] as { id: string; disabled: boolean; tenant_id: string | null; claimed_tenant_id: string | null; tenant_disabled: boolean };
+    let row = rows[0] as { id: string; disabled: boolean; tenant_id: string | null; claimed_tenant_id: string | null; tenant_disabled: boolean };
+    if (identity.provider === 'dev' && identity.tenant && row.claimed_tenant_id && row.tenant_id && row.claimed_tenant_id !== row.tenant_id) {
+      row = (await query(UPSERT, [identity.provider, `@`, identity.email ?? null, identity.name ?? null, identity.tenant]))[0] as typeof row;
+    }
     const user: ResolvedUser = {
       id: row.id, disabled: row.disabled,
       ...(row.tenant_id ? { tenantId: row.tenant_id } : {}),
