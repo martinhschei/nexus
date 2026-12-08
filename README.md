@@ -4,6 +4,19 @@ A safe, opinionated backend framework on PostgreSQL that AI agents can extend wi
 
 The framework is published as versioned Docker images. A project is a separate repository that only contains its own models, extensions and configuration, and pins a framework version. Upgrading the framework never touches project code.
 
+## Quick start
+
+Requires Docker, Node 22 and git.
+
+```
+npm install && npm link          # gives you the `nexus` command
+nexus up                         # starts the stack (picks free ports), prints the URL and a dev token
+nexus init my-app                # creates an empty project with AGENTS.md
+cd my-app                        # open your AI agent here and describe the app you want
+```
+
+The agent reads `AGENTS.md` and `<service>/api/v1/guide`, writes `models/`, `extensions/` and `tests/`, and loops with `nexus push . --mode check` until it is ok, then `--mode apply`. Other commands: `nexus status`, `nexus token`, `nexus down [--wipe]` (`--wipe` deletes the data).
+
 ## Core capabilities
 
 1. **Data models:** JSON specs generate tables, views, grants and constraints.

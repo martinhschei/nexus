@@ -7,6 +7,8 @@ import { withScratch } from './scratch.js';
 import type { Track } from './migrate.js';
 import { endpointsFor, planProject, planSql, writePlan, type Endpoint, type ModelPlan } from './models/plan.js';
 import { verifyPlan } from './models/verify.js';
+import { runUp, runDown, runStatus, devToken } from './up.js';
+import { runInit, resolveUrl, resolveToken } from './init.js';
 
 // nexus plan      [--project <dir>] [--json]            show the SQL and REST endpoints a spec change would produce
 // nexus generate  [--name <label>] [--accept <m,..>] [--dry-run]   write the migration and snapshots (after verifying on a scratch DB)
@@ -98,7 +100,7 @@ const option = (args: string[], name: string): string | undefined => {
   return value && !value.startsWith('--') ? value : undefined;
 };
 
-async function main(argv: string[]): Promise<number> {
+export async function main(argv: string[]): Promise<number> {
   const [command, ...args] = argv;
   const json = args.includes('--json');
   const project = option(args, 'project') ?? '.';
@@ -126,8 +128,8 @@ async function main(argv: string[]): Promise<number> {
   }
   if (command === 'push' || command === 'pull') {
     const dir = args[0] && !args[0].startsWith('--') ? args[0] : '.';
-    const url = option(args, 'url') ?? process.env.NEXUS_URL ?? 'http://localhost:8080';
-    const token = option(args, 'token') ?? process.env.NEXUS_TOKEN ?? '';
+    const url = await resolveUrl(option(args, 'url'), dir);
+    const token = await resolveToken(option(args, 'token'), url, dir);
     const { pushManifest, pullManifest } = await import('./remote.js');
     if (command === 'pull') {
       const files = await pullManifest(dir, url, token);
@@ -142,8 +144,8 @@ async function main(argv: string[]): Promise<number> {
   if (command === 'try') {
     const file = option(args, 'file');
     if (!file) { console.error('Usage: nexus try --file extensions/<name>.ts [--input <json> | --input-file <path>] [--as <role>[:<scope>]] --url <service> --token <admin token>'); return 2; }
-    const url = option(args, 'url') ?? process.env.NEXUS_URL ?? 'http://localhost:8080';
-    const token = option(args, 'token') ?? process.env.NEXUS_TOKEN ?? '';
+    const url = await resolveUrl(option(args, 'url'));
+    const token = await resolveToken(option(args, 'token'), url);
     const inputFile = option(args, 'input-file');
     const rawInput = inputFile ? await readFile(inputFile, 'utf8') : option(args, 'input') ?? '{}';
     let input: unknown;
@@ -155,10 +157,36 @@ async function main(argv: string[]): Promise<number> {
     print(r, r.ok ? `ok as ${r.as.role}${r.as.scope ? `:${r.as.scope}` : ''} (${r.duration_ms} ms)\nresult: ${JSON.stringify(r.result)}${logs ? `\n${logs}` : ''}` : `${r.problems.map(renderProblem).join('\n')}${logs ? `\n${logs}` : ''}`);
     return r.ok ? 0 : 1;
   }
-  console.error('Usage: nexus <plan|generate|check> [--project <dir>] [--json]\n       nexus push|pull <manifest-dir> --url <service> --token <admin token> [--mode plan|check|apply] [--force]\n       nexus try --file extensions/<name>.ts [--input <json> | --input-file <path>] [--as <role>[:<scope>]] --url <service> --token <admin token>');
+  if (command === 'up') {
+    const r = await runUp();
+    print(r, r.message);
+    return r.ok ? 0 : 1;
+  }
+  if (command === 'down') return runDown(args.includes('--wipe'));
+  if (command === 'status') {
+    const r = await runStatus();
+    print(r, r.running ? `Nexus is running at ${r.url}` : 'Nexus is not running. Start it with `nexus up`.');
+    return r.running ? 0 : 1;
+  }
+  if (command === 'token') {
+    const url = await resolveUrl(option(args, 'url'));
+    const token = await devToken(url, option(args, 'role') ?? 'admin');
+    if (!token) { console.error(`No development token from ${url}. Is Nexus running (nexus up) and in development mode?`); return 1; }
+    console.log(token);
+    return 0;
+  }
+  if (command === 'init') {
+    const target = args[0] && !args[0].startsWith('--') ? args[0] : undefined;
+    if (!target) { console.error('Usage: nexus init <folder> [--url <service>]'); return 2; }
+    const url = option(args, 'url');
+    const r = await runInit(target, url ? { url } : {});
+    print(r, r.message);
+    return r.ok ? 0 : 1;
+  }
+  console.error('Usage: nexus up | down [--wipe] | status | token | init <folder>\n       nexus <plan|generate|check> [--project <dir>] [--json]\n       nexus push|pull <manifest-dir> --url <service> --token <admin token> [--mode plan|check|apply] [--force]\n       nexus try --file extensions/<name>.ts [--input <json> | --input-file <path>] [--as <role>[:<scope>]] --url <service> --token <admin token>');
   return 2;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => process.exit(code));
 }
