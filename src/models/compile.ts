@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { normalize, type FieldSpec, type ModelSpec } from './spec.js';
+import { USER_REF, normalize, type FieldSpec, type ModelSpec } from './spec.js';
 
 // Spec -> SQL. Tables live in schema `app` (never exposed); the REST surface is the view `api.<name>`.
 // Every generated statement is deterministic so snapshots and diffs stay stable.
@@ -18,6 +18,7 @@ export const isTenant = (spec: ModelSpec): boolean => (spec.tenancy ?? 'tenant')
 export const fieldColumns = (spec: ModelSpec): string[] => Object.keys(spec.fields);
 
 function columnType(f: FieldSpec): string {
+  if (f.ref === USER_REF) return 'uuid';
   if (f.ref !== undefined) return 'bigint';
   switch (f.type) {
     case 'integer': return 'bigint';
@@ -66,10 +67,15 @@ export function columnDef(f: FieldSpec, field: string): string {
 }
 
 function foreignKey(spec: ModelSpec, field: string, f: FieldSpec, lookup: Lookup): string {
-  const target = lookup(f.ref as string);
   const table = spec.name;
   const action = (f.onDelete ?? 'restrict').toUpperCase();
   const name = ident(table, field, 'fkey');
+  if (f.ref === USER_REF) {
+    // Composite key: a row can only point at a user of its own tenant.
+    const onDelete = action === 'SET NULL' ? `SET NULL (${qi(field)})` : action;
+    return `CONSTRAINT ${qi(name)} FOREIGN KEY (nexus_tenant_id, ${qi(field)}) REFERENCES core.users (tenant_id, id) ON DELETE ${onDelete}`;
+  }
+  const target = lookup(f.ref as string);
   const targetTable = `app.${qi(f.ref as string)}`;
   if (isTenant(spec) && target && isTenant(target)) {
     // Composite key: a row can only point at a row of its own tenant.

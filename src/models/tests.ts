@@ -1,7 +1,7 @@
 import type pg from 'pg';
 import { problem, type Problem } from '../problem.js';
 import { fieldColumns, isTenant, qi } from './compile.js';
-import { normalize, type FieldSpec, type ModelSpec } from './spec.js';
+import { USER_REF, normalize, type FieldSpec, type ModelSpec } from './spec.js';
 
 // Tenancy and grant tests generated for every model, run inside one transaction that is rolled back.
 // They exercise the real view, grants and constraints as the real request roles.
@@ -93,6 +93,7 @@ export async function runModelTests(client: pg.Client, specsRaw: ModelSpec[]): P
     const values: Record<string, unknown> = {};
     for (const [field, f] of Object.entries(spec.fields)) {
       if (field in overrides) { values[field] = overrides[field]; continue; }
+      if (f.ref === USER_REF) { values[field] = (await identity(client, 'web_user', scope)).sub; continue; }
       if (f.ref !== undefined) {
         const parent = specs.get(f.ref);
         // Self-references and cycles are left empty; the field must be optional for the sample to be valid.
@@ -146,6 +147,12 @@ export async function runModelTests(client: pg.Client, specsRaw: ModelSpec[]): P
         check(m, 'service sees all tenants', all.rows.length >= 2, `service saw ${all.rows.length} row(s), expected at least 2`);
 
         for (const [field, f] of Object.entries(spec.fields)) {
+          if (f.ref === USER_REF) {
+            const other = (await identity(client, 'web_user', 'tenant-a')).sub;
+            const cross = await insertSample(spec, 'tenant-b', { [field]: other });
+            check(m, `cross-tenant user reference via ${field} is rejected`, cross.error !== undefined, 'tenant B could reference a user of tenant A');
+            continue;
+          }
           const target = f.ref !== undefined ? specs.get(f.ref) : undefined;
           if (!target || !isTenant(target)) continue;
           const foreign = parents.get(`${target.name}:tenant-a`);

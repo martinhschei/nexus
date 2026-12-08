@@ -11,7 +11,10 @@ export type Classification = (typeof CLASSIFICATIONS)[number];
 export const ON_DELETE = ['restrict', 'cascade', 'set null'] as const;
 export const STANDARD_COLUMNS = ['id', 'nexus_tenant_id', 'nexus_user_id', 'external_id', 'created_at', 'updated_at'] as const;
 // Names the framework uses in the api schema; a model must not shadow them.
-export const RESERVED_MODEL_NAMES = ['models', 'model_columns', 'model_relations', 'problems', 'entity_changes', 'access_log', 'outbox', 'events', 'migrations', 'audit_events'];
+export const RESERVED_MODEL_NAMES = ['models', 'model_columns', 'model_relations', 'problems', 'entity_changes', 'access_log', 'outbox', 'events', 'migrations', 'audit_events', 'user', 'users'];
+
+// `ref: "user"` points at a Nexus user (a uuid from the service's user list), not at a model.
+export const USER_REF = 'user';
 
 export interface FieldSpec {
   type?: FieldType;
@@ -181,11 +184,14 @@ function validateField(fname: string, raw: unknown, spec: Record<string, unknown
       bad(`${at}/type`, `unknown type ${JSON.stringify(f.type)}`, s ? `Did you mean "${s}"?` : `Types: ${FIELD_TYPES.join(', ')}`, s);
       return;
     }
+  } else if (f.ref === USER_REF) {
+    if ((spec.tenancy ?? 'tenant') === 'global') bad(`${at}/ref`, 'a global model cannot reference users', 'Make this model tenant-scoped, or drop the reference');
+    if (f.onDelete !== undefined && !(ON_DELETE as readonly unknown[]).includes(f.onDelete)) bad(`${at}/onDelete`, `must be one of ${ON_DELETE.join(', ')}`, 'Default is "restrict"');
   } else {
     const target = typeof f.ref === 'string' ? models.get(f.ref) : undefined;
     if (!target) {
       const s = didYouMean(String(f.ref), [...models.keys()]);
-      bad(`${at}/ref`, `unknown model ${JSON.stringify(f.ref)}`, s ? `Did you mean "${s}"?` : `Create models/${String(f.ref)}.json first. Models: ${[...models.keys()].join(', ') || 'none'}`, s);
+      bad(`${at}/ref`, `unknown model ${JSON.stringify(f.ref)}`, s ? `Did you mean "${s}"?` : `Create models/${String(f.ref)}.json first, or use "user" to point at a person. Models: ${[...models.keys()].join(', ') || 'none'}`, s);
     } else if ((spec.tenancy ?? 'tenant') === 'global' && (target.tenancy ?? 'tenant') === 'tenant') {
       bad(`${at}/ref`, `a global model cannot reference tenant model "${target.name}"`, 'Make this model tenant-scoped, or drop the reference');
     }

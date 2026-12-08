@@ -1,5 +1,5 @@
 import { isTenant } from './models/compile.js';
-import { normalize, type FieldSpec, type ModelSpec } from './models/spec.js';
+import { USER_REF, normalize, type FieldSpec, type ModelSpec } from './models/spec.js';
 import { CATALOG } from './problem.js';
 import type { Declaration } from './extensions.js';
 
@@ -7,6 +7,7 @@ import type { Declaration } from './extensions.js';
 export function exampleValue(f: FieldSpec): unknown {
   if (f.examples?.length) return f.examples[0];
   if (f.default !== undefined) return f.default;
+  if (f.ref === USER_REF) return '00000000-0000-4000-8000-000000000000';
   if (f.ref !== undefined) return 1;
   switch (f.type) {
     case 'integer': return f.min ?? 1;
@@ -34,6 +35,7 @@ export function exampleInput(spec: ModelSpec): Record<string, unknown> {
 
 function fieldSchema(f: FieldSpec): Record<string, unknown> {
   const base: Record<string, unknown> = { description: f.description };
+  if (f.ref === USER_REF) return { ...base, type: 'string', format: 'uuid', description: `${f.description} (id of a user; list members with GET /api/v1/users)` };
   if (f.ref !== undefined) return { ...base, type: 'integer', description: `${f.description} (id of a ${f.ref})` };
   switch (f.type) {
     case 'integer': return { ...base, type: 'integer', ...(f.min !== undefined ? { minimum: f.min } : {}), ...(f.max !== undefined ? { maximum: f.max } : {}) };
@@ -126,7 +128,7 @@ export function buildOpenApi(specsRaw: ModelSpec[], serverUrl: string, exts: Dec
 }
 
 const TS_TYPE: Record<string, string> = { integer: 'number', decimal: 'number', boolean: 'boolean', json: 'unknown' };
-const tsType = (f: FieldSpec): string => (f.ref !== undefined ? 'number' : f.type === 'enum' ? (f.values ?? []).map((v) => JSON.stringify(v)).join(' | ') || 'string' : (TS_TYPE[f.type ?? 'text'] ?? 'string'));
+const tsType = (f: FieldSpec): string => (f.ref === USER_REF ? 'string' : f.ref !== undefined ? 'number' : f.type === 'enum' ? (f.values ?? []).map((v) => JSON.stringify(v)).join(' | ') || 'string' : (TS_TYPE[f.type ?? 'text'] ?? 'string'));
 
 // A dependency-free typed client (fetch only). Errors throw NexusError carrying the problem.
 export function buildClient(specsRaw: ModelSpec[]): string {
@@ -224,7 +226,7 @@ export function buildGuide(specsRaw: ModelSpec[], baseUrl: string, development: 
     '- **What went wrong:** `code`, `detail`, `errors[]`. **Where:** `location` (`model`, `field`, `rule`, and for manifests `file`, `pointer`, `step`). **Context:** `context.request` (what you sent), `context.as` (role and tenant), `context.expected` vs `context.actual`, `context.field_spec` (the model rule that fired).',
     'Statuses: 401 sign in, 403 not allowed, 404 unknown model (see `suggestion`), 409 duplicate/in use, 422 invalid value.', '',
     '## 5. Define or change models (admin token)', '',
-    `Models are JSON specs (JSON Schema: ${baseUrl}/api/v1/model.schema.json). A model is \`{"name","description","tenancy":"tenant|global","fields":{...},"unique":[["a","b"]],"indexes":[["a"]]}\`. Field keywords: \`type\` (text, integer, decimal, boolean, date, timestamp, email, url, enum, json), \`ref\` (name of another model, a foreign key), \`onDelete\` (restrict|cascade|set null), \`required\`, \`default\`, \`unique\`, \`values\` (for enum), \`min\`, \`max\`, \`minLength\`, \`maxLength\`, \`pattern\`, \`precision\`, \`scale\`, \`examples\`, \`description\`. Every row also has \`id\`, \`external_id\` (your own optional identifier; do not declare it), \`nexus_tenant_id\` (the owning tenant, tenant models only) and \`nexus_user_id\` (the creating user), both uuids set by Nexus from your token and never writable, and timestamps. Use an admin token${development ? ` (\`GET ${baseUrl}/api/v1/dev/token?role=admin\`)` : ''}, then loop until \`ok\` is true:`,
+    `Models are JSON specs (JSON Schema: ${baseUrl}/api/v1/model.schema.json). A model is \`{"name","description","tenancy":"tenant|global","fields":{...},"unique":[["a","b"]],"indexes":[["a"]]}\`. Field keywords: \`type\` (text, integer, decimal, boolean, date, timestamp, email, url, enum, json), \`ref\` (name of another model, a foreign key; or \`"user"\` for a person: the value is a user uuid, and \`GET ${baseUrl}/api/v1/users\` lists the tenant's members as \`{id,name,email}\` so a frontend can pick one; a row can only point at users of its own tenant), \`onDelete\` (restrict|cascade|set null), \`required\`, \`default\`, \`unique\`, \`values\` (for enum), \`min\`, \`max\`, \`minLength\`, \`maxLength\`, \`pattern\`, \`precision\`, \`scale\`, \`examples\`, \`description\`. Every row also has \`id\`, \`external_id\` (your own optional identifier; do not declare it), \`nexus_tenant_id\` (the owning tenant, tenant models only) and \`nexus_user_id\` (the creating user), both uuids set by Nexus from your token and never writable, and timestamps. Use an admin token${development ? ` (\`GET ${baseUrl}/api/v1/dev/token?role=admin\`)` : ''}, then loop until \`ok\` is true:`,
     `1. \`POST ${baseUrl}/api/v1/admin/plan\` with \`{"models":[<spec>, ...]}\`: returns the SQL and endpoints, changes nothing.`,
     `2. \`POST ${baseUrl}/api/v1/admin/check\`: builds a throwaway copy of the current database, applies your change and runs generated tenant-isolation/permission tests. Fix every entry in \`problems[]\` (follow \`hint\`/\`suggestion\`) and repeat. Changes nothing.`,
     `3. \`POST ${baseUrl}/api/v1/admin/apply\`: runs check, then applies the change atomically. The new endpoints, guide and client are available immediately.`,
@@ -261,7 +263,7 @@ export function buildGuide(specsRaw: ModelSpec[], baseUrl: string, development: 
   for (const spec of specs) {
     lines.push(`### ${spec.name}${isTenant(spec) ? '' : ' (shared, read-only)'}`, spec.description, '');
     for (const [field, f] of Object.entries(spec.fields)) {
-      const rules = [f.ref ? `reference to ${f.ref}` : f.type, f.required ? (f.default === undefined ? 'required' : `default ${JSON.stringify(f.default)}`) : 'optional', f.unique ? 'unique' : '', f.values ? `one of ${f.values.join('|')}` : '', f.min !== undefined ? `min ${f.min}` : '', f.max !== undefined ? `max ${f.max}` : ''].filter(Boolean).join(', ');
+      const rules = [f.ref === USER_REF ? 'reference to a user (uuid, see GET /api/v1/users)' : f.ref ? `reference to ${f.ref}` : f.type, f.required ? (f.default === undefined ? 'required' : `default ${JSON.stringify(f.default)}`) : 'optional', f.unique ? 'unique' : '', f.values ? `one of ${f.values.join('|')}` : '', f.min !== undefined ? `min ${f.min}` : '', f.max !== undefined ? `max ${f.max}` : ''].filter(Boolean).join(', ');
       lines.push(`- \`${field}\` (${rules}): ${f.description}`);
     }
     lines.push('');

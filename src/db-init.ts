@@ -23,7 +23,7 @@ const MODELER_GRANTS = `
   GRANT USAGE, CREATE ON SCHEMA app, api TO modeler;
   DO $$ DECLARE r record; BEGIN
     FOR r IN SELECT n.nspname, c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname IN ('app', 'api') AND c.relkind IN ('r', 'p', 'v', 'm') AND pg_get_userbyid(c.relowner) <> 'modeler' AND NOT (n.nspname = 'api' AND c.relname = 'audit_events')
+             WHERE n.nspname IN ('app', 'api') AND c.relkind IN ('r', 'p', 'v', 'm') AND pg_get_userbyid(c.relowner) <> 'modeler' AND NOT (n.nspname = 'api' AND c.relname IN ('audit_events', 'users'))
     LOOP
       EXECUTE format('ALTER %s %I.%I OWNER TO modeler', CASE r.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'TABLE' END, r.nspname, r.relname);
     END LOOP;
@@ -36,6 +36,9 @@ const MODELER_GRANTS = `
   DO $$ BEGIN
     IF to_regclass('api.audit_events') IS NOT NULL AND (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'api.audit_events'::regclass) = 'modeler' THEN
       ALTER VIEW api.audit_events OWNER TO postgres;
+    END IF;
+    IF to_regclass('api.users') IS NOT NULL AND (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'api.users'::regclass) = 'modeler' THEN
+      ALTER VIEW api.users OWNER TO postgres;
     END IF;
   END $$;
   GRANT USAGE ON SCHEMA authz, core TO modeler;

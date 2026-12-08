@@ -160,6 +160,12 @@ export function createGateway(options: GatewayOptions): http.Server {
       });
     }
 
+    if (path === '/api/v1/users' && req.method === 'GET') {
+      if (!DATA_ROLES.includes(String(user?.role))) return fail(problem('permission_denied', 'This token cannot list users', `Use a token with one of the roles: ${DATA_ROLES.join(', ')}`));
+      const upstream = await fetch(`${options.postgrestUrl}/users${url.search}`, { headers: { authorization: asInternal(user as NexusUser, req) } });
+      return { status: upstream.status, body: await upstream.text(), headers: { 'content-type': 'application/json; charset=utf-8' } };
+    }
+
     if (path === '/api/v1/audit' && req.method === 'GET') {
       if (!DATA_ROLES.includes(String(user?.role))) return fail(problem('permission_denied', 'This token cannot read the audit trail', `Use a token with one of the roles: ${DATA_ROLES.join(', ')}`));
       const upstream = await fetch(`${options.postgrestUrl}/audit_events${url.search}`, { headers: { authorization: asInternal(user as NexusUser, req) } });

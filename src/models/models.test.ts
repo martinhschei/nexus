@@ -69,3 +69,19 @@ test('an invalid regex pattern is reported against the model file', async () => 
     assert.ok(r.problems.some((p) => p.code === 'model_sql_failed' || p.code === 'spec_invalid'));
   } finally { await rm(root, { recursive: true }); }
 });
+
+test('a ref to "user" passes generated tests incl. cross-tenant rejection, and is refused on global models', async () => {
+  const note = { name: 'note_share', description: 'A note shared with a person', tenancy: 'tenant', fields: { person: { ref: 'user', description: 'Person it is shared with', required: true } } };
+  const root = await project([note]);
+  try {
+    assert.ok((await runGenerate(root)).ok);
+    const r = await runCheck(root);
+    assert.ok(r.ok, JSON.stringify(r.problems));
+  } finally { await rm(root, { recursive: true }); }
+
+  const bad = await project([{ ...note, name: 'pin', tenancy: 'global' }]);
+  try {
+    const r = await runPlan(bad);
+    assert.ok(JSON.stringify(r).includes('global model cannot reference users'));
+  } finally { await rm(bad, { recursive: true }); }
+});
