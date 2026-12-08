@@ -27,6 +27,31 @@
         "read": { "type": "string", "examples": ["nexus_user_id = $caller"] },
         "write": { "type": "string", "examples": ["nexus_user_id = $caller"] }
       }
+    },
+    "stream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rooms"],
+      "description": "Push changes of this model live over GET /api/v1/stream. A room is a row: 'project:7' (any model), the keyword 'tenant', or 'user:<id>'. You may join a room if you can read that row.",
+      "properties": {
+        "rooms": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 1,
+            "properties": {
+              "ref": { "type": "string", "description": "A required ref field: the row it points at is the room (e.g. a task streams to its project)." },
+              "self": { "const": true, "description": "The row's own room (e.g. order:5)." },
+              "tenant": { "const": true, "description": "Everyone in the tenant." },
+              "user": { "type": "string", "description": "A 'ref: user' field: only that user." }
+            },
+            "additionalProperties": false
+          }
+        },
+        "events": { "type": "array", "items": { "enum": ["create", "update", "delete"] }, "description": "Default: all three." }
+      }
     }
   },
   "definitions": {

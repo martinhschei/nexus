@@ -1,5 +1,5 @@
 import { problem, type Problem } from '../problem.js';
-import { checks, columnDef, columnType, commentSql, constraintSql, foreignKeyName, foreignKeySql, indexName, indexSql, qi, registrySql, uniqueName, uniqueSql, viewSql, accessSql, dropAccessSql, type Lookup } from './compile.js';
+import { checks, columnDef, columnType, commentSql, constraintSql, foreignKeyName, foreignKeySql, indexName, indexSql, qi, registrySql, uniqueName, uniqueSql, viewSql, accessSql, dropAccessSql, streamSql, dropStreamSql, type Lookup } from './compile.js';
 import { normalize, type FieldSpec, type ModelSpec } from './spec.js';
 
 // Changes that cannot lose or reject data are generated directly. Changes that can are refused with a hint. In
@@ -116,6 +116,10 @@ export function diffModel(beforeRaw: ModelSpec, afterRaw: ModelSpec, lookup: Loo
     if (before.access) sql.push(dropAccessSql(before));
     viewChanged = true;
     sql.push(...accessSql(after, lookup));
+  }
+  if (!same(before.stream ?? null, after.stream ?? null)) {
+    if (before.stream) sql.push(dropStreamSql(before));
+    sql.push(...streamSql(after));
   }
   // The view selects the columns, so it has to go before columns are dropped or retyped and come back at the end.
   if (viewChanged) {

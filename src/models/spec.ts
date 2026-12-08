@@ -48,9 +48,16 @@ export interface ModelSpec {
   unique?: string[][];
   indexes?: string[][];
   access?: { read?: string; write?: string };
+  stream?: StreamSpec;
 }
 
-const SPEC_KEYS = ['$schema', 'name', 'description', 'tenancy', 'classification', 'fields', 'unique', 'indexes', 'access'];
+// Where changes of this model are pushed live. A room is always a row of some model ("project:7"), the keyword
+// "tenant", or "user:<id>"; who may join is decided by who may read that row.
+export type StreamRoom = { ref: string } | { self: true } | { tenant: true } | { user: string };
+export const STREAM_EVENTS = ['create', 'update', 'delete'] as const;
+export interface StreamSpec { rooms: StreamRoom[]; events?: (typeof STREAM_EVENTS)[number][] }
+
+const SPEC_KEYS = ['$schema', 'name', 'description', 'tenancy', 'classification', 'fields', 'unique', 'indexes', 'access', 'stream'];
 const FIELD_KEYS = ['type', 'ref', 'onDelete', 'description', 'required', 'default', 'unique', 'values', 'min', 'max', 'minLength', 'maxLength', 'pattern', 'precision', 'scale', 'classification', 'examples', 'unit'];
 const IDENT = /^[a-z][a-z0-9_]{0,23}$/;
 const RULE_TYPES: Record<string, FieldType[]> = {
@@ -78,7 +85,8 @@ export function normalize(spec: ModelSpec): ModelSpec {
     fields,
     ...(spec.unique?.length ? { unique: spec.unique } : {}),
     ...(spec.indexes?.length ? { indexes: spec.indexes } : {}),
-    ...(spec.access && (spec.access.read || spec.access.write) ? { access: spec.access } : {})
+    ...(spec.access && (spec.access.read || spec.access.write) ? { access: spec.access } : {}),
+    ...(spec.stream?.rooms?.length ? { stream: { rooms: spec.stream.rooms, events: [...(spec.stream.events ?? STREAM_EVENTS)].sort() as StreamSpec['events'] } } : {})
   };
 }
 
@@ -164,7 +172,42 @@ export function validateSpec(raw: unknown, file: string, models: Map<string, Mod
     });
   }
   if (spec.access !== undefined) validateAccess(spec, fieldNames, models, bad);
+  if (spec.stream !== undefined) validateStream(spec, models, bad);
   return out;
+}
+
+function validateStream(spec: Record<string, unknown>, models: Map<string, ModelSpec>, bad: Bad): void {
+  const stream = spec.stream;
+  if (!stream || typeof stream !== 'object' || Array.isArray(stream)) { bad('/stream', 'must be an object', 'Example: { "rooms": [{ "ref": "project" }] }'); return; }
+  const s = stream as Record<string, unknown>;
+  for (const key of Object.keys(s)) if (key !== 'rooms' && key !== 'events') bad(`/stream/${key}`, `unknown key "${key}"`, 'Use "rooms" and optionally "events"', didYouMean(key, ['rooms', 'events']));
+  if (s.events !== undefined && (!Array.isArray(s.events) || !s.events.length || s.events.some((e) => !(STREAM_EVENTS as readonly string[]).includes(String(e))))) bad('/stream/events', `must be a non-empty list of ${STREAM_EVENTS.join(', ')}`, 'Omit "events" to stream all three');
+  if (!Array.isArray(s.rooms) || !s.rooms.length) { bad('/stream/rooms', 'must be a non-empty list of rooms', 'Rooms: { "ref": "<ref field>" } (the parent row), { "self": true }, { "tenant": true }, { "user": "<ref user field>" }'); return; }
+  const fields = (spec.fields && typeof spec.fields === 'object' ? spec.fields : {}) as Record<string, FieldSpec>;
+  const global = spec.tenancy === 'global';
+  const seen = new Set<string>();
+  s.rooms.forEach((room, i) => {
+    const at = `/stream/rooms/${i}`;
+    if (!room || typeof room !== 'object' || Array.isArray(room) || Object.keys(room).length !== 1) { bad(at, 'each room is an object with exactly one key', 'Use { "ref": "project" }, { "self": true }, { "tenant": true } or { "user": "assignee" }'); return; }
+    const [kind, value] = Object.entries(room)[0] as [string, unknown];
+    if (seen.has(`${kind}:${String(value)}`)) bad(at, 'duplicate room', 'List each room once');
+    seen.add(`${kind}:${String(value)}`);
+    if (kind === 'self') { if (value !== true) bad(at, '"self" must be true', '{ "self": true }'); return; }
+    if (kind === 'tenant') {
+      if (value !== true) bad(at, '"tenant" must be true', '{ "tenant": true }');
+      if (global) bad(at, 'global models have no tenant room', 'Global rows are reference data: stream them with { "self": true } and let every tenant join the row\'s room');
+      return;
+    }
+    if (kind !== 'ref' && kind !== 'user') { bad(at, `unknown room kind "${kind}"`, 'Use ref, self, tenant or user', didYouMean(kind, ['ref', 'self', 'tenant', 'user'])); return; }
+    if (kind === 'user' && global) { bad(at, 'global models cannot stream to a user', 'A global row belongs to no user'); return; }
+    const field = typeof value === 'string' ? fields[value] : undefined;
+    if (!field) { bad(at, `unknown field ${JSON.stringify(value)}`, `Name a field of this model: ${Object.keys(fields).join(', ')}`, typeof value === 'string' ? didYouMean(value, Object.keys(fields)) : undefined); return; }
+    if (kind === 'ref') {
+      if (!field.ref || field.ref === USER_REF) { bad(at, `field "${String(value)}" is not a reference to a model`, 'A ref room needs a "ref" field pointing at the model whose row is the room (the parent); use { "user": ... } for ref user fields'); return; }
+      if (!field.required) bad(at, `field "${String(value)}" must be required`, 'Add "required": true so every row belongs to a room');
+      if (!models.has(field.ref)) bad(at, `field "${String(value)}" points at unknown model "${field.ref}"`, 'Fix the ref first');
+    } else if (field.ref !== USER_REF) bad(at, `field "${String(value)}" is not a "ref": "user" field`, 'A user room needs a field with "ref": "user"');
+  });
 }
 
 function validateAccess(spec: Record<string, unknown>, fieldNames: string[], models: Map<string, ModelSpec>, bad: Bad): void {

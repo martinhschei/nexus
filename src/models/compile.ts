@@ -140,6 +140,21 @@ END $nexus$;`,
 
 export const dropAccessSql = (spec: ModelSpec): string => `DROP FUNCTION IF EXISTS app.${qi(ident(spec.name, 'access'))}() CASCADE;`;
 
+// Live stream: one trigger writes the change to the outbox for every room the model declares.
+export function streamSql(input: ModelSpec): string[] {
+  const spec = normalize(input);
+  if (!spec.stream) return [];
+  const descriptors = spec.stream.rooms.map((room) => {
+    if ('ref' in room) return { k: 'ref', f: room.ref, m: spec.fields[room.ref]?.ref };
+    if ('user' in room) return { k: 'user', f: room.user };
+    return { k: 'self' in room ? 'self' : 'tenant' };
+  });
+  const ops = (spec.stream.events ?? []).map((e) => ({ create: 'INSERT', update: 'UPDATE', delete: 'DELETE' })[e]).join(' OR ');
+  return [`CREATE TRIGGER nexus_stream AFTER ${ops} ON app.${qi(spec.name)} FOR EACH ROW EXECUTE FUNCTION events.emit_change(${ql(JSON.stringify(descriptors))});`];
+}
+
+export const dropStreamSql = (spec: ModelSpec): string => `DROP TRIGGER IF EXISTS nexus_stream ON app.${qi(spec.name)};`;
+
 export function viewSql(spec: ModelSpec, lookup: Lookup): string[] {
   const cols = ['id', ...(isTenant(spec) ? ['nexus_tenant_id'] : []), 'nexus_user_id', 'external_id', ...fieldColumns(spec), 'created_at', 'updated_at'].map(qi).join(', ');
   const read = spec.access?.read ? ` AND (authz.is_service() OR (${rule(spec, spec.access.read, lookup)}))` : '';
@@ -218,6 +233,7 @@ export function createParts(input: ModelSpec, lookup: Lookup): { tables: string[
   out.push(`CREATE TRIGGER ${qi(ident(spec.name, 'touch'))} BEFORE UPDATE ON ${t} FOR EACH ROW EXECUTE FUNCTION core.touch_updated_at();`);
   out.push(`CREATE TRIGGER nexus_audit AFTER INSERT OR UPDATE OR DELETE ON ${t} FOR EACH ROW EXECUTE FUNCTION audit.log_change();`);
   out.push(...accessSql(spec, lookup));
+  out.push(...streamSql(spec));
   const views = [...viewSql(spec, lookup), ...commentSql(spec).filter((s) => s.startsWith('COMMENT ON TABLE') || s.includes(` ON COLUMN app.`)), ...registrySql(spec), `NOTIFY pgrst, 'reload schema';`];
   return { tables: out, views };
 }
