@@ -56,6 +56,24 @@ test('the frontend brief covers sign-in, conventions, errors and every model', (
   }
 });
 
+test('stream is documented in the guide, brief, openapi and client', async () => {
+  const live: ModelSpec[] = [specs[0] as ModelSpec, { name: 'task', description: 'A task', fields: { customer: { ref: 'customer', description: 'Customer', required: true } }, stream: { rooms: [{ ref: 'customer' }], events: ['create', 'update', 'delete'] } }];
+  const guide = buildGuide(live, 'http://nexus.test', true);
+  assert.ok(guide.includes('Live updates') && guide.includes('/api/v1/stream/ticket') && guide.includes('Last-Event-ID'));
+  assert.ok(guide.includes('changes stream to `customer:{customer}`'));
+  const brief = buildFrontendBrief(live, 'http://nexus.test', true);
+  assert.ok(brief.includes('Streamed to: `customer:{customer}`') && brief.includes("client.subscribe(['customer:1']"));
+  const doc = buildOpenApi(live, 'http://x') as { paths: Record<string, unknown> };
+  assert.ok(doc.paths['/api/v1/stream'] && doc.paths['/api/v1/stream/ticket']);
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-client-'));
+  try {
+    await writeFile(join(dir, 'client.ts'), buildClient(live));
+    await writeFile(join(dir, 'use.ts'), `import { createClient } from './client';\nconst c = createClient({ baseUrl: 'http://x', token: 't' });\nexport const stop: () => void = c.subscribe(['customer:1'], { onEvent: (e) => { const r: string = e.room; void r; } });\n`);
+    const program = ts.createProgram([join(dir, 'client.ts'), join(dir, 'use.ts')], { strict: true, noEmit: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'], types: [], skipLibCheck: true });
+    assert.deepEqual(ts.getPreEmitDiagnostics(program).map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')), []);
+  } finally { await rm(dir, { recursive: true }); }
+});
+
 test('the guide tells an agent how to authenticate, discover, call and handle errors', () => {
   const guide = buildGuide(specs, 'http://nexus.test', true);
   for (const part of ['/api/v1/dev/token', '/api/v1/client.ts', 'Authorization: Bearer', '?tier=eq.pro', 'problem+json', '### customer', '### rate (shared, read-only)', `{"name":"Acme"}`]) {

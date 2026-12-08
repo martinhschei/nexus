@@ -1,6 +1,6 @@
 import { isTenant } from './models/compile.js';
 import { USER_REF, normalize, type FieldSpec, type ModelSpec } from './models/spec.js';
-import { exampleInput, exampleValue, requiredFields } from './agent-surface.js';
+import { exampleInput, exampleValue, requiredFields, describeRooms } from './agent-surface.js';
 import type { Declaration } from './extensions.js';
 
 const tsType = (f: FieldSpec): string => {
@@ -83,11 +83,32 @@ export function buildFrontendBrief(specsRaw: ModelSpec[], baseUrl: string, devel
     }
     if (required.length) out.push(`Required on create: ${required.map((r) => `\`${r}\``).join(', ')}.`, '');
     if (refs.length) out.push(`Related: ${refs.map(([n, f]) => `\`${n}\` points at ${f.ref} (embed with \`?select=*,${f.ref}(*)\`)`).join('; ')}.`, '');
+    if (spec.stream) out.push(`Streamed to: ${describeRooms(spec).join(', ')}. Subscribe to those rooms (section 7) to see changes live instead of polling.`, '');
   }
   if (!specs.length) out.push('No models exist yet.', '');
   out.push('## 5. Custom endpoints', '');
   if (exts.length) for (const d of exts) out.push(`- \`${d.method} ${baseUrl}/api/v1/x${d.route}\` (${(Array.isArray(d.role) ? d.role : [d.role]).join(', ')}): ${d.summary}`);
   else out.push('None. Everything is available through the data API above.');
   out.push('', '## 6. Users', `\`GET ${baseUrl}/api/v1/users\` lists the people in the signed-in user's tenant as \`{id, name, email}\`. Use it for pickers on fields that point at a user. The current user's own id is the \`nexus_user_id\` on rows they created.`, '');
+    const live = specs.filter((s) => s.stream);
+    out.push('## 7. Live updates', '');
+    if (live.length) {
+      out.push(`Models marked "Streamed to" push their changes. Open ONE connection for all rooms you show (\`<model>:<id>\` such as \`project:7\`, \`tenant\`, \`user:<id>\`):`, '', '```ts',
+        `const client = createClient({ baseUrl: '${baseUrl}', token });`,
+        `const stop = client.subscribe(['${live[0] ? roomExample(live[0]) : 'tenant'}'], {`,
+        '  onEvent: (e) => { /* e.type "task.updated", e.row is the full row when you may read it, otherwise refetch e.id */ },',
+        '  onReset: () => { /* missed too much: refetch the list */ }',
+        '});', '```', '',
+        'Load the list first with GET, then apply events on top (dedupe by `id`; update in place by row `id`; remove on `deleted`). Without the typed client, browsers use `POST /api/v1/stream/ticket` and `EventSource`. A room you may not read returns 404.');
+    } else out.push('None of the models stream. Poll the data API, or ask for `stream` to be added to a model.');
+    out.push('');
   return out.join('\n');
 }
+
+  const roomExample = (spec: ModelSpec): string => {
+    const r = spec.stream?.rooms[0];
+    if (!r) return 'tenant';
+    if ('ref' in r) return `${spec.fields[r.ref]?.ref}:1`;
+    if ('self' in r) return `${spec.name}:1`;
+    return 'tenant' in r ? 'tenant' : 'user:<user id>';
+  };

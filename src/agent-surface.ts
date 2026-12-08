@@ -106,6 +106,22 @@ export function buildOpenApi(specsRaw: ModelSpec[], serverUrl: string, exts: Dec
     };
   }
 
+  paths['/api/v1/stream'] = { get: {
+    operationId: 'stream', summary: 'Live updates (Server-Sent Events)',
+    description: 'Subscribe to rooms: `<model>:<id>` (you must be able to read that row), `tenant`, or `user:<your id>`. Events: `<model>.created|updated|deleted` with data {model,id,op,room,row?}. `row` only if you may read it. Resume with `Last-Event-ID`. Browsers: use `ticket`.',
+    parameters: [
+      { name: 'room', in: 'query', required: false, schema: { type: 'string' }, description: 'Comma-separated rooms, max 20. Required unless `ticket` is given.' },
+      { name: 'ticket', in: 'query', required: false, schema: { type: 'string' }, description: 'Single-use ticket from POST /api/v1/stream/ticket (for EventSource).' },
+      { name: 'after', in: 'query', required: false, schema: { type: 'integer' }, description: 'Replay events after this id.' }
+    ],
+    responses: { '200': { description: 'text/event-stream', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errors }
+  } };
+  paths['/api/v1/stream/ticket'] = { post: {
+    operationId: 'streamTicket', summary: 'Single-use stream ticket for browsers',
+    requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['rooms'], properties: { rooms: { type: 'array', items: { type: 'string' } } } } } } },
+    responses: { '200': { description: 'Ticket valid for 30 seconds', content: { 'application/json': { schema: { type: 'object', properties: { ticket: { type: 'string' }, expires_in: { type: 'integer' }, use: { type: 'string' } } } } } }, ...errors }
+  } };
+
   for (const d of exts) {
     const roles = Array.isArray(d.role) ? d.role : [d.role];
     const op: Record<string, unknown> = {
@@ -137,7 +153,9 @@ export function buildClient(specsRaw: ModelSpec[]): string {
   out.push(`export interface Problem { code: string; title: string; detail: string; hint: string; suggestion?: string; status?: number; request_id?: string; errors?: Array<{ field: string; rule?: string; message: string; hint?: string }> }`);
   out.push(`export class NexusError extends Error { constructor(readonly problem: Problem) { super(\`\${problem.code}: \${problem.detail} (\${problem.hint})\`); } }`);
   out.push(`export type Filter<T> = { [K in keyof T]?: string }; // e.g. { tier: 'eq.pro' }; see the guide for operators`);
-  out.push(`export interface ListOptions<T> { filter?: Filter<T>; select?: Array<keyof T & string>; order?: string; limit?: number; offset?: number }`, '');
+  out.push(`export interface ListOptions<T> { filter?: Filter<T>; select?: Array<keyof T & string>; order?: string; limit?: number; offset?: number }`);
+  out.push(`/** One live update. \`row\` is present only when this user may read it; otherwise fetch the row by id. Deletes carry the id only. */`);
+  out.push(`export interface StreamEvent { eventId: string; type: string; model: string; id: number | string; op: 'create' | 'update' | 'delete'; room: string; row?: Record<string, unknown>; at?: string; request_id?: string }`, '');
   for (const spec of specs) {
     const name = cap(spec.name);
     const required = new Set(requiredFields(spec));
@@ -164,7 +182,50 @@ export function buildClient(specsRaw: ModelSpec[]): string {
   out.push(`  function query<T>(o: ListOptions<T> = {}): Record<string, string> {`);
   out.push(`    return { ...(o.filter as Record<string, string> | undefined), ...(o.select ? { select: o.select.join(',') } : {}), ...(o.order ? { order: o.order } : {}), ...(o.limit !== undefined ? { limit: String(o.limit) } : {}), ...(o.offset !== undefined ? { offset: String(o.offset) } : {}) };`);
   out.push(`  }`);
+  out.push(`  /** Live updates: one connection for all rooms, reconnects with a fresh token and resumes after the last event. Returns a function that stops it. */`);
+  out.push(`  function subscribe(rooms: string[], handlers: { onEvent: (e: StreamEvent) => void; onReset?: () => void; onLeft?: (room: string) => void; onError?: (error: unknown) => void }): () => void {`);
+  out.push(`    let stopped = false;`);
+  out.push(`    let last = 0;`);
+  out.push(`    let abort: AbortController | undefined;`);
+  out.push(`    (async () => {`);
+  out.push(`      let delay = 1000;`);
+  out.push(`      while (!stopped) {`);
+  out.push(`        try {`);
+  out.push(`          const token = typeof options.token === 'function' ? await options.token() : options.token;`);
+  out.push(`          abort = new AbortController();`);
+  out.push(`          const res = await fetch(options.baseUrl + '/api/v1/stream?room=' + encodeURIComponent(rooms.join(',')), { headers: { authorization: 'Bearer ' + token, accept: 'text/event-stream', ...(last ? { 'last-event-id': String(last) } : {}) }, signal: abort.signal });`);
+  out.push(`          if (!res.ok) { const p = (await res.json()) as Problem; if (res.status === 404 || res.status === 422 || res.status === 403) { handlers.onError?.(new NexusError(p)); return; } throw new NexusError(p); }`);
+  out.push(`          delay = 1000;`);
+  out.push(`          const reader = (res.body as ReadableStream<Uint8Array>).getReader();`);
+  out.push(`          const decoder = new TextDecoder();`);
+  out.push(`          let buffer = '';`);
+  out.push(`          for (;;) {`);
+  out.push(`            const { done, value } = await reader.read();`);
+  out.push(`            if (done) break;`);
+  out.push(`            buffer += decoder.decode(value, { stream: true });`);
+  out.push(`            let at: number;`);
+  out.push(`            while ((at = buffer.indexOf('\\n\\n')) >= 0) {`);
+  out.push(`              const block = buffer.slice(0, at);`);
+  out.push(`              buffer = buffer.slice(at + 2);`);
+  out.push(`              let id = ''; let type = ''; let data = '';`);
+  out.push(`              for (const line of block.split('\\n')) { if (line.startsWith('id: ')) id = line.slice(4); else if (line.startsWith('event: ')) type = line.slice(7); else if (line.startsWith('data: ')) data += line.slice(6); }`);
+  out.push(`              if (type === 'reset') { handlers.onReset?.(); continue; }`);
+  out.push(`              if (type === 'left') { handlers.onLeft?.((JSON.parse(data) as { room: string }).room); continue; }`);
+  out.push(`              if (!id || !data || Number(id) <= last) continue;`);
+  out.push(`              last = Number(id);`);
+  out.push(`              const d = JSON.parse(data) as Omit<StreamEvent, 'eventId' | 'type'>;`);
+  out.push(`              handlers.onEvent({ eventId: id, type, ...d });`);
+  out.push(`            }`);
+  out.push(`          }`);
+  out.push(`        } catch (error) { if (stopped) return; handlers.onError?.(error); }`);
+  out.push(`        await new Promise((r) => setTimeout(r, delay));`);
+  out.push(`        delay = Math.min(delay * 2, 15000);`);
+  out.push(`      }`);
+  out.push(`    })();`);
+  out.push(`    return () => { stopped = true; abort?.abort(); };`);
+  out.push(`  }`);
   out.push(`  return {`);
+  out.push(`    subscribe,`);
   for (const spec of specs) {
     const name = cap(spec.name);
     out.push(`    ${spec.name}: {`);
@@ -177,6 +238,36 @@ export function buildClient(specsRaw: ModelSpec[]): string {
   out.push(`  };`, `}`, '');
   return out.join('\n');
 }
+
+// Room names a model's changes are pushed to, as readable patterns for guides and briefs.
+export function describeRooms(spec: ModelSpec): string[] {
+  return (spec.stream?.rooms ?? []).map((room) => {
+    if ('ref' in room) return `\`${spec.fields[room.ref]?.ref}:{${room.ref}}\` (the ${spec.fields[room.ref]?.ref} this row points at)`;
+    if ('self' in room) return `\`${spec.name}:{id}\` (the row's own room)`;
+    if ('tenant' in room) return '`tenant` (everyone in the tenant)';
+    return `\`user:{${room.user}}\` (only that user)`;
+  });
+}
+
+const LIVE_GUIDE = (baseUrl: string): string[] => [
+  '### Live updates (stream)', '',
+  'To push changes to people who are watching something (a board, an order, a feed, a price), add `"stream"` to the model whose changes should be pushed. No code, no extension. A **room** is a row: `project:7`, `order:5`, `ticker:3`; or the keyword `tenant`, or `user:<id>`. You may join a room if you can read that row (the model\'s `access` rules decide), so authentication is the same as everywhere else.',
+  '`"stream": {"rooms": [{"ref": "project"}], "events": ["create","update","delete"]}` (`events` is optional; default all three).',
+  '',
+  '| You want | Room | Add to the model that changes |',
+  '| --- | --- | --- |',
+  '| Changes of children under a parent (tasks on a project, messages in a conversation, comments on a post) | the parent row, e.g. `project:7` | `{"ref": "project"}` (a required `ref` field) |',
+  '| Changes of one row (an order\'s status, a document) | the row itself, e.g. `order:5` | `{"self": true}` |',
+  '| A feed or notice for everyone in the tenant | `tenant` | `{"tenant": true}` |',
+  '| Notifications for one person | `user:<their id>` | `{"user": "assignee"}` (a `ref: "user"` field) |',
+  '| Reference data like prices, shared by all tenants | the row, e.g. `ticker:3` | a global model with `{"self": true}` |',
+  '',
+  'Several rooms may be listed, and several models may feed one room (tasks and comments both into `project:7`). A group is a model whose `access` rule checks a membership model; its members join `group:<id>`. A chat is a `conversation` model plus a `message` model with `{"ref": "conversation"}`.',
+  `**Subscribe:** \`GET ${baseUrl}/api/v1/stream?room=project:7,tenant\` with the bearer token (Server-Sent Events, up to 20 rooms per connection; use one connection for all rooms). A room you cannot read answers 404. Frames: \`id: <n>\`, \`event: task.created|updated|deleted\`, \`data: {model, id, op, room, row?}\`. **\`row\` is present only if this subscriber may read it**; otherwise only the id arrives and the client should GET the row, which then decides. Deletes carry only the id. A row that moves to another room is an \`updated\` in the new room and a \`deleted\` in the old one.`,
+  `**Browsers** cannot send headers with \`EventSource\`: \`POST ${baseUrl}/api/v1/stream/ticket\` with \`{"rooms":["project:7"]}\` returns a single-use \`ticket\` (valid 30 s); open \`${baseUrl}/api/v1/stream?ticket=<ticket>\`. The typed client's \`subscribe(rooms, handlers)\` does this, reconnects and resumes for you.`,
+  '**Reliability:** events are written in the same transaction as the change (a rollback sends nothing) and kept 24 hours. On reconnect send `Last-Event-ID` (EventSource does it itself) to receive what was missed; an `event: reset` means too much was missed, so refetch. Treat events as at-least-once and dedupe by `id`. Other events: `left` (you can no longer read a room), `auth_expired` (reconnect with a new token), `overflow` (too slow, reconnect). Limit: 20 open streams per user.',
+  'Do not write an extension or polling for this.', ''
+];
 
 export function buildGuide(specsRaw: ModelSpec[], baseUrl: string, development: boolean, exts: Declaration[] = []): string {
   const specs = specsRaw.map(normalize);
@@ -247,6 +338,7 @@ export function buildGuide(specsRaw: ModelSpec[], baseUrl: string, development: 
     'By default every user of a tenant sees every row of the tenant. To limit rows per user, add `"access"` to a model: `{"read": "<SQL condition>", "write": "<SQL condition>"}`. Each is a plain SQL boolean condition about one row of that model; `$caller` is the id of the user making the request. Rules run in the database on every path (data API, extensions, try), so never filter private data in the frontend or in an extension. `read` omitted: tenant-wide. `write` omitted (when `access` is present): `nexus_user_id = $caller`, only the creator may change or delete. Admin/service callers are not limited.',
     'Private per user: `"access": {"read": "nexus_user_id = $caller"}`. Shared with chosen users: design an ordinary pivot model (e.g. `note_share` with `note` ref note, `person` ref user, `can_edit` boolean) and reference it with a subquery; every table in a subquery needs an alias and refers to a model by name, restricted to your tenant automatically: `"read": "nexus_user_id = $caller OR EXISTS (SELECT 1 FROM note_share s WHERE s.note = note.id AND s.person = $caller)"`, `"write": "nexus_user_id = $caller OR EXISTS (SELECT 1 FROM note_share s WHERE s.note = note.id AND s.person = $caller AND s.can_edit)"`. Guard the pivot too, or anyone could share anything: `note_share` gets `"write": "EXISTS (SELECT 1 FROM note n WHERE n.id = note_share.note AND n.nexus_user_id = $caller)"` and `"read": "nexus_user_id = $caller OR person = $caller"`. Qualify columns with the model name or alias. Allowed: comparisons, AND/OR/NOT, IN, LIKE, BETWEEN, IS [NOT] NULL, COALESCE, `lower upper length abs now`, casts to common types and `EXISTS`/`IN` subqueries with FROM/JOIN/WHERE only. Anything else is refused with a hint. Add `indexes` for the columns a rule filters on (e.g. the pivot\'s `note` and `person`).',
     'Test rules with several users of one tenant: a step may say `"as":{"user":"alice"}`; `"$user_bob"` in a body or query is bob\'s user id (any label you use in `as.user` exists). Example: alice creates a note and shares it with bob; expect bob `GET note` `{"rows":1}`, carol `{"rows":0}`, bob updating without `can_edit` `{"ok":false}`. Saved tests also catch accidental widening of a rule. Changing a rule rebuilds it atomically; review the plan.', '',
+    ...LIVE_GUIDE(baseUrl),
     '## 6. Custom endpoints (extensions)', '',
     'Use a model for data and CRUD. Write an extension only for logic a model cannot express (a calculation, a formatted answer, validation across inputs). An extension is one TypeScript file, `extensions/<name>.ts`, that default-exports `defineEndpoint(...)`; it becomes `<METHOD> /api/v1/x<route>` with auth, input validation and OpenAPI built in.',
     '```ts',
@@ -278,6 +370,7 @@ export function buildGuide(specsRaw: ModelSpec[], baseUrl: string, development: 
       const rules = [f.ref === USER_REF ? 'reference to a user (uuid, see GET /api/v1/users)' : f.ref ? `reference to ${f.ref}` : f.type, f.required ? (f.default === undefined ? 'required' : `default ${JSON.stringify(f.default)}`) : 'optional', f.unique ? 'unique' : '', f.values ? `one of ${f.values.join('|')}` : '', f.min !== undefined ? `min ${f.min}` : '', f.max !== undefined ? `max ${f.max}` : ''].filter(Boolean).join(', ');
       lines.push(`- \`${field}\` (${rules}): ${f.description}`);
     }
+    if (spec.stream) lines.push(`- Live: changes stream to ${describeRooms(spec).join(', ')} (events: ${(spec.stream.events ?? []).join(', ')}).`);
     lines.push('');
   }
   if (!specs.length) lines.push('No models are defined yet.', '');

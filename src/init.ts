@@ -82,6 +82,8 @@ Every row belongs to a tenant and a creating user, access is checked in the data
 **Name endpoints for what they return.** The name is the contract and people read it: use \`todos-with-readers\` (todos I created, each with its readers), not \`my-todo-reads\` (reads as "todos I have read"). Reads: \`<what is returned>[-with-<extra>|-by-<filter>]\`; actions: \`<verb>-<object>\` (\`mark-todo-read\`). Avoid \`my-\`, \`get-\`, \`data\`, \`info\` and names that can mean the reverse. State exactly who and what is included in the endpoint's \`description\`. Before writing an endpoint, check the data API: listing, filtering and embedding related rows (\`?select=*,todo_read(*)\`) is built in, and access rules already limit rows to the caller.
 
 **Never send who the caller is.** The authenticated user is known from the token. Never put a user id, tenant id, email or role of the caller in a request body, query string or endpoint input (for example \`userId\`, \`owner_id\`, \`created_by\`, \`tenant_id\`): the client could send someone else's, and that is an impersonation hole. Read it from \`ctx.caller.sub\` in an extension, and let \`nexus_user_id\` fill itself in on data rows. Filter "my rows" with an access rule (\`$caller\`), not with a client-supplied id. A user id is only accepted as input when it names a *different* user (for example whom to share with), and then it must be a \`ref: "user"\` field.
+
+**Live updates need no code.** To push changes to people watching something (a board, an order, a feed, prices), add \`"stream": {"rooms": [...]}\` to the model; see "Live updates" in \`/api/v1/guide\`. Do not poll or write an extension for it.
 `;
 
 export interface InitResult { ok: boolean; dir: string; files: string[]; message: string }
