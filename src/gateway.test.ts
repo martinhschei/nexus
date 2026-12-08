@@ -88,6 +88,14 @@ test('writes default to returning the row; upstream errors become problems', asy
   assert.equal(unknown.suggestion, 'name');
 });
 
+test('lists default to newest first unless the caller orders', async () => {
+  reply = { status: 200, body: [] };
+  await fetch(`${base}/api/v1/data/customer?select=*`, { headers: auth() });
+  assert.match(seen.url ?? '', /order=created_at\.desc,id\.desc/);
+  await fetch(`${base}/api/v1/data/customer?order=name.asc`, { headers: auth() });
+  assert.equal(seen.url?.includes('created_at'), false);
+});
+
 test('a GET that carries a body (some clients send one) is not a server error', async () => {
   reply = { status: 200, body: [] };
   const status = await new Promise<number>((resolve, reject) => {

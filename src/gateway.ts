@@ -168,7 +168,8 @@ export function createGateway(options: GatewayOptions): http.Server {
 
     if (path === '/api/v1/audit' && req.method === 'GET') {
       if (!DATA_ROLES.includes(String(user?.role))) return fail(problem('permission_denied', 'This token cannot read the audit trail', `Use a token with one of the roles: ${DATA_ROLES.join(', ')}`));
-      const upstream = await fetch(`${options.postgrestUrl}/audit_events${url.search}`, { headers: { authorization: asInternal(user as NexusUser, req) } });
+      const auditSearch = new URLSearchParams(url.search).has('order') ? url.search : `${url.search}${url.search.length > 1 ? '&' : '?'}order=at.desc,id.desc`;
+      const upstream = await fetch(`${options.postgrestUrl}/audit_events${auditSearch}`, { headers: { authorization: asInternal(user as NexusUser, req) } });
       const text = await upstream.text();
       if (upstream.status >= 400) {
         let parsed: { code?: string; message?: string; details?: string } = {};
@@ -244,6 +245,8 @@ export function createGateway(options: GatewayOptions): http.Server {
     if ((method === 'POST' || method === 'PATCH') && !headers.prefer) headers.prefer = 'return=representation';
     // fetch refuses a body on GET/HEAD; clients such as Postman may still send one, so it is ignored.
     const payload = method === 'GET' || method === 'HEAD' ? Buffer.alloc(0) : body;
+    // Lists default to newest first (id breaks ties so paging is stable); an explicit "order" wins.
+    if (method === 'GET' && !new URLSearchParams(search).has('order')) search += `${search.length > 1 ? '&' : '?'}order=created_at.desc,id.desc`;
     const send = () => fetch(`${options.postgrestUrl}/${model}${search}`, {
       method, headers, ...(payload.length ? { body: new Uint8Array(payload) } : {})
     });
