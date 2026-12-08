@@ -1,0 +1,77 @@
+// @nexus/sdk, contract v1 for custom logic. Extensions are TypeScript files in `extensions/` of the manifest.
+// Each file default-exports one endpoint made with defineEndpoint.
+// Nexus owns identity, tenancy, grants, transactions, schema, audit and limits; code only receives the
+// capabilities on `ctx`. Nothing here gives raw SQL, DDL, or access outside the caller's tenant.
+
+export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+export type Role = 'web_user' | 'integration' | 'service';
+
+/** Who is calling. `sub` is the Nexus user id and `tenantId` the Nexus tenant id (absent only for `service`); `scope` is the tenant's key in your identity provider. */
+export interface Caller { sub: string; role: Role; scope?: string; tenantId?: string }
+
+/** Every row has these columns; the rest are the model's own fields. */
+export interface Row { id: string; external_id: string | null; created_at: string; updated_at: string; [field: string]: unknown }
+
+/** A value means equals; an object combines operators. */
+export type Condition = Json | { eq?: Json; neq?: Json; gt?: Json; gte?: Json; lt?: Json; lte?: Json; in?: Json[]; like?: string; is_null?: boolean };
+export type Where = Record<string, Condition>;
+export interface ListOptions { where?: Where; order?: string; limit?: number; offset?: number }
+
+/** Reads and writes one model as the caller: tenant isolation, grants and constraints apply exactly as on the data API.
+ *  Only the models and operations declared in `access` are allowed; `get` returns null when the row is missing or invisible, `update` and `remove` fail with `not_found`. */
+export interface Table<R extends Row = Row> {
+  list(options?: ListOptions): Promise<R[]>;
+  get(id: string): Promise<R | null>;
+  count(where?: Where): Promise<number>;
+  create(values: Partial<R>): Promise<R>;
+  update(id: string, patch: Partial<R>): Promise<R>;
+  remove(id: string): Promise<void>;
+}
+
+/** Filled in by `nexus types` (generated from the manifest's models) so `ctx.db.task` is typed. Empty until then. */
+export interface Models {}
+export type Db = { [M in keyof Models]: Table<Models[M] & Row> } & { [model: string]: Table };
+
+export type Operation = 'read' | 'create' | 'update' | 'delete';
+/** model -> operations: `read` allows list/get/count, `create`, `update`, and `delete` allows remove. */
+export type Access = Record<string, Operation[]>;
+
+export type FailCode = 'validation_failed' | 'conflict' | 'permission_denied' | 'not_found' | `x_${string}`;
+export interface FailOptions { hint?: string; field?: string }
+
+export interface Capabilities {
+  caller: Caller;
+  db: Db;
+  /** Everything in one call is already ONE transaction: it commits when the handler returns and rolls back when it fails.
+   *  Use tx for a part that can fail and be recovered from: if `fn` throws, only its writes are undone. */
+  tx<T>(fn: (tx: { db: Db }) => Promise<T>): Promise<T>;
+  /** Stops the handler and returns an RFC 9457 problem. Write `throw ctx.fail(...)` so TypeScript knows the code after it is unreachable. Extension codes start with `x_`. */
+  fail(code: FailCode, detail: string, options?: FailOptions): never;
+  log(message: string, data?: Json): void;
+}
+
+export interface EndpointDeclaration<I = Json, O = Json> {
+  kind: 'endpoint';
+  /** Mounted at /api/v1/x<route>. */
+  route: `/${string}`;
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  /** Roles allowed to call it. */
+  role: Role | Role[];
+  summary: string;
+  description?: string;
+  /** JSON Schema for the query (GET) or body (others). Validated by Nexus before the handler runs. */
+  input?: Record<string, unknown>;
+  /** JSON Schema of the response. Documents the endpoint and is checked in `check` and `try`. */
+  output?: Record<string, unknown>;
+  /** Default 2000, maximum 10000. */
+  timeoutMs?: number;
+  /** What `ctx.db` may touch, as the caller. Deny by default: without `access` there is no database access. Shown in the plan. */
+  access?: Access;
+  handler(ctx: Capabilities, input: I): Promise<O> | O;
+}
+
+export type Extension = EndpointDeclaration<any, any>;
+
+export const defineEndpoint = <I = Json, O = Json>(declaration: Omit<EndpointDeclaration<I, O>, 'kind'>): EndpointDeclaration<I, O> => ({ kind: 'endpoint', ...declaration });
+
+// Planned, not in v1: defineHook (before/after writes), ctx.emit, ctx.fetch, ctx.secret, jobs and subscribers.

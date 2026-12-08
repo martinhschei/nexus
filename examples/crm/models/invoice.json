@@ -1,0 +1,1 @@
+{"name":"invoice","description":"An invoice sent to a customer","fields":{"customer":{"ref":"customer","description":"Billed customer","required":true},"amount":{"type":"integer","description":"Amount in cents","min":0,"default":0}}}

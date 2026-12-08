@@ -1,0 +1,30 @@
+{
+  "classification": "internal",
+  "description": "A company we do business with",
+  "fields": {
+    "email": {
+      "description": "Billing contact",
+      "type": "email",
+      "unique": true
+    },
+    "name": {
+      "description": "Company name",
+      "examples": [
+        "Acme"
+      ],
+      "required": true,
+      "type": "text"
+    },
+    "tier": {
+      "default": "free",
+      "description": "Plan tier",
+      "type": "enum",
+      "values": [
+        "free",
+        "pro"
+      ]
+    }
+  },
+  "name": "customer",
+  "tenancy": "tenant"
+}

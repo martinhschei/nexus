@@ -1,0 +1,228 @@
+import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { didYouMean, problem, type Problem } from '../problem.js';
+
+// A model spec (models/<name>.json) describes one table and its REST view. Validation reports every problem
+// at once, each with a JSON pointer, a hint and a "did you mean" suggestion where one exists.
+export const FIELD_TYPES = ['text', 'integer', 'decimal', 'boolean', 'date', 'timestamp', 'email', 'url', 'enum', 'json'] as const;
+export type FieldType = (typeof FIELD_TYPES)[number];
+export const CLASSIFICATIONS = ['public', 'internal', 'personal', 'sensitive'] as const;
+export type Classification = (typeof CLASSIFICATIONS)[number];
+export const ON_DELETE = ['restrict', 'cascade', 'set null'] as const;
+export const STANDARD_COLUMNS = ['id', 'nexus_tenant_id', 'nexus_user_id', 'external_id', 'created_at', 'updated_at'] as const;
+// Names the framework uses in the api schema; a model must not shadow them.
+export const RESERVED_MODEL_NAMES = ['models', 'model_columns', 'model_relations', 'problems', 'entity_changes', 'access_log', 'outbox', 'events', 'migrations', 'audit_events'];
+
+export interface FieldSpec {
+  type?: FieldType;
+  ref?: string;
+  onDelete?: (typeof ON_DELETE)[number];
+  description: string;
+  required?: boolean;
+  default?: unknown;
+  unique?: boolean;
+  values?: string[];
+  min?: number;
+  max?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  precision?: number;
+  scale?: number;
+  classification?: Classification;
+  examples?: unknown[];
+  unit?: string;
+}
+
+export interface ModelSpec {
+  $schema?: string;
+  name: string;
+  description: string;
+  tenancy?: 'tenant' | 'global';
+  classification?: Classification;
+  fields: Record<string, FieldSpec>;
+  unique?: string[][];
+  indexes?: string[][];
+}
+
+const SPEC_KEYS = ['$schema', 'name', 'description', 'tenancy', 'classification', 'fields', 'unique', 'indexes'];
+const FIELD_KEYS = ['type', 'ref', 'onDelete', 'description', 'required', 'default', 'unique', 'values', 'min', 'max', 'minLength', 'maxLength', 'pattern', 'precision', 'scale', 'classification', 'examples', 'unit'];
+const IDENT = /^[a-z][a-z0-9_]{0,23}$/;
+const RULE_TYPES: Record<string, FieldType[]> = {
+  values: ['enum'],
+  min: ['integer', 'decimal'],
+  max: ['integer', 'decimal'],
+  minLength: ['text', 'email', 'url'],
+  maxLength: ['text', 'email', 'url'],
+  pattern: ['text'],
+  precision: ['decimal'],
+  scale: ['decimal']
+};
+
+type Bad = (pointer: string, detail: string, hint: string, suggestion?: string) => void;
+
+// Defaults filled in so compile, diff and snapshots all see the same shape.
+export function normalize(spec: ModelSpec): ModelSpec {
+  const fields: Record<string, FieldSpec> = {};
+  for (const [name, f] of Object.entries(spec.fields)) fields[name] = f.ref !== undefined ? { ...f, onDelete: f.onDelete ?? 'restrict' } : { ...f };
+  return {
+    name: spec.name,
+    description: spec.description,
+    tenancy: spec.tenancy ?? 'tenant',
+    classification: spec.classification ?? 'internal',
+    fields,
+    ...(spec.unique?.length ? { unique: spec.unique } : {}),
+    ...(spec.indexes?.length ? { indexes: spec.indexes } : {})
+  };
+}
+
+const sortKeys = (value: unknown): unknown =>
+  Array.isArray(value) ? value.map(sortKeys)
+    : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, sortKeys(v)]))
+      : value;
+
+// Stable text form: used for snapshots and for comparing specs.
+export const canonical = (spec: ModelSpec): string => JSON.stringify(sortKeys(normalize(spec)), null, 2) + '\n';
+
+export interface LoadedSpec { file: string; spec: ModelSpec }
+
+export async function loadSpecs(modelsDir: string): Promise<{ specs: LoadedSpec[]; problems: Problem[] }> {
+  const specs: LoadedSpec[] = [];
+  const problems: Problem[] = [];
+  let files: string[] = [];
+  try { files = (await readdir(modelsDir)).filter((f) => f.endsWith('.json') && f !== 'model.schema.json').sort(); } catch { /* no models yet */ }
+  for (const file of files) {
+    const path = `models/${file}`;
+    try {
+      specs.push({ file: path, spec: JSON.parse(await readFile(join(modelsDir, file), 'utf8')) as ModelSpec });
+    } catch (error) {
+      problems.push(problem('spec_unreadable', `${path}: ${(error as Error).message}`, 'Fix the JSON syntax (check commas and quotes)', { location: { file: path } }));
+    }
+  }
+  return { specs, problems };
+}
+
+export function validateSpecs(loaded: LoadedSpec[]): Problem[] {
+  const byName = new Map(loaded.filter((l) => typeof l.spec?.name === 'string').map((l) => [l.spec.name, l.spec]));
+  return loaded.flatMap(({ file, spec }) => validateSpec(spec, file, byName));
+}
+
+export function validateSpec(raw: unknown, file: string, models: Map<string, ModelSpec>): Problem[] {
+  const out: Problem[] = [];
+  const bad: Bad = (pointer, detail, hint, suggestion) =>
+    out.push(problem('spec_invalid', `${file}${pointer}: ${detail}`, hint, { location: { file, pointer: pointer || '/' }, ...(suggestion ? { suggestion } : {}) }));
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    bad('', 'the spec must be a JSON object', 'Start from an example: { "name": "tasks", "description": "...", "fields": { ... } }');
+    return out;
+  }
+  const spec = raw as Record<string, unknown>;
+  for (const key of Object.keys(spec)) {
+    if (!SPEC_KEYS.includes(key)) {
+      const s = didYouMean(key, SPEC_KEYS);
+      bad(`/${key}`, `unknown key "${key}"`, s ? `Did you mean "${s}"?` : `Allowed keys: ${SPEC_KEYS.join(', ')}`, s);
+    }
+  }
+  const name = spec.name;
+  if (typeof name !== 'string' || !IDENT.test(name)) bad('/name', `must be lower-case snake_case, at most 24 characters (got ${JSON.stringify(name)})`, 'Use a plural noun such as "orders"');
+  else {
+    if (file !== `models/${name}.json`) bad('/name', `the file must be named ${name}.json`, `Rename the file to models/${name}.json or change "name"`);
+    if (RESERVED_MODEL_NAMES.includes(name)) bad('/name', `"${name}" is reserved by the framework`, 'Pick another name');
+  }
+  if (typeof spec.description !== 'string' || !spec.description.trim()) bad('/description', 'is required', 'Say what one row represents; it appears in the API docs for agents and people');
+  if (spec.tenancy !== undefined && spec.tenancy !== 'tenant' && spec.tenancy !== 'global') bad('/tenancy', `must be "tenant" or "global" (got ${JSON.stringify(spec.tenancy)})`, '"tenant" rows are private per tenant; "global" is shared reference data');
+  if (spec.classification !== undefined && !CLASSIFICATIONS.includes(spec.classification as Classification)) bad('/classification', `must be one of ${CLASSIFICATIONS.join(', ')}`, 'Use "personal" for data that identifies a person', didYouMean(String(spec.classification), CLASSIFICATIONS));
+
+  const fields = spec.fields;
+  const fieldNames: string[] = [];
+  if (!fields || typeof fields !== 'object' || Array.isArray(fields) || !Object.keys(fields).length) {
+    bad('/fields', 'must be an object with at least one field', 'Add e.g. "title": { "type": "text", "required": true, "description": "..." }');
+  } else {
+    for (const [fname, f] of Object.entries(fields as Record<string, unknown>)) {
+      fieldNames.push(fname);
+      validateField(fname, f, spec, models, bad);
+    }
+  }
+  for (const list of ['unique', 'indexes'] as const) {
+    const value = spec[list];
+    if (value === undefined) continue;
+    if (!Array.isArray(value)) { bad(`/${list}`, 'must be a list of field lists', 'Example: [["title"], ["status", "due_on"]]'); continue; }
+    value.forEach((cols, i) => {
+      if (!Array.isArray(cols) || !cols.length) { bad(`/${list}/${i}`, 'must be a non-empty list of field names', 'Example: ["title"]'); return; }
+      for (const col of cols) {
+        if (!fieldNames.includes(String(col))) {
+          const s = didYouMean(String(col), fieldNames);
+          bad(`/${list}/${i}`, `unknown field "${String(col)}"`, s ? `Did you mean "${s}"?` : `Fields: ${fieldNames.join(', ')}`, s);
+        }
+      }
+    });
+  }
+  return out;
+}
+
+function validateField(fname: string, raw: unknown, spec: Record<string, unknown>, models: Map<string, ModelSpec>, bad: Bad): void {
+  const at = `/fields/${fname}`;
+  if (!IDENT.test(fname)) bad(at, 'field names must be lower-case snake_case, at most 24 characters', 'Rename the field, e.g. "due_on"');
+  if ((STANDARD_COLUMNS as readonly string[]).includes(fname)) bad(at, `"${fname}" is added by the framework`, 'Remove it from the spec');
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { bad(at, 'must be an object', 'Example: { "type": "text", "description": "..." }'); return; }
+  const f = raw as Record<string, unknown>;
+  for (const key of Object.keys(f)) {
+    if (!FIELD_KEYS.includes(key)) {
+      const s = didYouMean(key, FIELD_KEYS);
+      bad(`${at}/${key}`, `unknown key "${key}"`, s ? `Did you mean "${s}"?` : `Allowed keys: ${FIELD_KEYS.join(', ')}`, s);
+    }
+  }
+  if (typeof f.description !== 'string' || !f.description.trim()) bad(`${at}/description`, 'is required', 'Say what the field means; agents and the API docs rely on it');
+  const hasType = f.type !== undefined;
+  const hasRef = f.ref !== undefined;
+  if (hasType === hasRef) { bad(at, 'set exactly one of "type" or "ref"', 'Use "type" for plain values and "ref": "<model>" to point at another model'); return; }
+  if (hasType) {
+    if (!FIELD_TYPES.includes(f.type as FieldType)) {
+      const s = didYouMean(String(f.type), FIELD_TYPES);
+      bad(`${at}/type`, `unknown type ${JSON.stringify(f.type)}`, s ? `Did you mean "${s}"?` : `Types: ${FIELD_TYPES.join(', ')}`, s);
+      return;
+    }
+  } else {
+    const target = typeof f.ref === 'string' ? models.get(f.ref) : undefined;
+    if (!target) {
+      const s = didYouMean(String(f.ref), [...models.keys()]);
+      bad(`${at}/ref`, `unknown model ${JSON.stringify(f.ref)}`, s ? `Did you mean "${s}"?` : `Create models/${String(f.ref)}.json first. Models: ${[...models.keys()].join(', ') || 'none'}`, s);
+    } else if ((spec.tenancy ?? 'tenant') === 'global' && (target.tenancy ?? 'tenant') === 'tenant') {
+      bad(`${at}/ref`, `a global model cannot reference tenant model "${target.name}"`, 'Make this model tenant-scoped, or drop the reference');
+    }
+    if (f.onDelete !== undefined && !(ON_DELETE as readonly unknown[]).includes(f.onDelete)) bad(`${at}/onDelete`, `must be one of ${ON_DELETE.join(', ')}`, 'Default is "restrict"');
+    if (f.onDelete === 'set null' && f.required === true) bad(`${at}/onDelete`, '"set null" cannot be combined with "required": true', 'Use "restrict" or "cascade", or make the field optional');
+  }
+  const type = f.type as FieldType | undefined;
+  for (const [rule, allowed] of Object.entries(RULE_TYPES)) {
+    if (f[rule] !== undefined && (!type || !allowed.includes(type))) bad(`${at}/${rule}`, `"${rule}" only applies to ${allowed.join(', ')} fields`, `Remove "${rule}" or change the type`);
+  }
+  if (type && f.onDelete !== undefined) bad(`${at}/onDelete`, '"onDelete" only applies to "ref" fields', 'Remove it');
+  if (type === 'enum' && (!Array.isArray(f.values) || !f.values.length || f.values.some((v) => typeof v !== 'string' || !v))) {
+    bad(`${at}/values`, 'enum fields need a non-empty list of strings', 'Example: "values": ["open", "done"]');
+  }
+  if (typeof f.min === 'number' && typeof f.max === 'number' && f.min > f.max) bad(`${at}/min`, `min (${f.min}) is above max (${f.max})`, 'Swap them');
+  if (typeof f.minLength === 'number' && typeof f.maxLength === 'number' && f.minLength > f.maxLength) bad(`${at}/minLength`, 'minLength is above maxLength', 'Swap them');
+  if (typeof f.precision === 'number' && typeof f.scale === 'number' && f.scale > f.precision) bad(`${at}/scale`, `scale (${f.scale}) is above precision (${f.precision})`, 'Scale counts digits after the decimal point, within precision');
+  if (f.default !== undefined && type && !defaultMatches(type, f)) bad(`${at}/default`, `${JSON.stringify(f.default)} does not match type ${type}`, defaultHint(type, f));
+}
+
+function defaultMatches(type: FieldType, f: Record<string, unknown>): boolean {
+  const d = f.default;
+  switch (type) {
+    case 'integer': return Number.isInteger(d);
+    case 'decimal': return typeof d === 'number';
+    case 'boolean': return typeof d === 'boolean';
+    case 'date': return typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d);
+    case 'timestamp': return typeof d === 'string' && !Number.isNaN(Date.parse(d));
+    case 'enum': return typeof d === 'string' && Array.isArray(f.values) && f.values.includes(d);
+    case 'json': return true;
+    default: return typeof d === 'string';
+  }
+}
+
+function defaultHint(type: FieldType, f: Record<string, unknown>): string {
+  if (type === 'enum') return `Use one of: ${Array.isArray(f.values) ? f.values.join(', ') : '(add "values")'}`;
+  if (type === 'date') return 'Use a date string like "2026-12-31"';
+  if (type === 'timestamp') return 'Use an ISO timestamp like "2026-12-31T10:00:00Z"';
+  return `Use a value of type ${type}`;
+}

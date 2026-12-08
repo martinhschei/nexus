@@ -1,0 +1,275 @@
+import { isTenant } from './models/compile.js';
+import { normalize, type FieldSpec, type ModelSpec } from './models/spec.js';
+import { CATALOG } from './problem.js';
+import type { Declaration } from './extensions.js';
+
+// Everything an agent needs to build a frontend against the running service, generated from the stored models.
+export function exampleValue(f: FieldSpec): unknown {
+  if (f.examples?.length) return f.examples[0];
+  if (f.default !== undefined) return f.default;
+  if (f.ref !== undefined) return 1;
+  switch (f.type) {
+    case 'integer': return f.min ?? 1;
+    case 'decimal': return f.min ?? 1.5;
+    case 'boolean': return true;
+    case 'date': return '2026-01-01';
+    case 'timestamp': return '2026-01-01T00:00:00Z';
+    case 'email': return 'user@example.com';
+    case 'url': return 'https://example.com';
+    case 'json': return {};
+    case 'enum': return f.values?.[0];
+    default: return 'text'.padEnd(f.minLength ?? 1, 'x');
+  }
+}
+
+// Fields a client must send: required and without a default.
+export const requiredFields = (spec: ModelSpec): string[] =>
+  Object.entries(spec.fields).filter(([, f]) => f.required && f.default === undefined).map(([name]) => name);
+
+export function exampleInput(spec: ModelSpec): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const name of requiredFields(spec)) out[name] = exampleValue(spec.fields[name] as FieldSpec);
+  return out;
+}
+
+function fieldSchema(f: FieldSpec): Record<string, unknown> {
+  const base: Record<string, unknown> = { description: f.description };
+  if (f.ref !== undefined) return { ...base, type: 'integer', description: `${f.description} (id of a ${f.ref})` };
+  switch (f.type) {
+    case 'integer': return { ...base, type: 'integer', ...(f.min !== undefined ? { minimum: f.min } : {}), ...(f.max !== undefined ? { maximum: f.max } : {}) };
+    case 'decimal': return { ...base, type: 'number', ...(f.min !== undefined ? { minimum: f.min } : {}), ...(f.max !== undefined ? { maximum: f.max } : {}) };
+    case 'boolean': return { ...base, type: 'boolean' };
+    case 'date': return { ...base, type: 'string', format: 'date' };
+    case 'timestamp': return { ...base, type: 'string', format: 'date-time' };
+    case 'json': return base;
+    case 'enum': return { ...base, type: 'string', enum: f.values };
+    default: return {
+      ...base, type: 'string',
+      ...(f.type === 'email' ? { format: 'email' } : {}), ...(f.type === 'url' ? { format: 'uri' } : {}),
+      ...(f.minLength !== undefined ? { minLength: f.minLength } : {}), ...(f.maxLength !== undefined ? { maxLength: f.maxLength } : {}), ...(f.pattern !== undefined ? { pattern: f.pattern } : {})
+    };
+  }
+}
+
+const cap = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1).replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+
+export function buildOpenApi(specsRaw: ModelSpec[], serverUrl: string, exts: Declaration[] = []): Record<string, unknown> {
+  const specs = specsRaw.map(normalize);
+  const schemas: Record<string, unknown> = {
+    Problem: {
+      type: 'object', required: ['code', 'title', 'detail', 'hint'],
+      description: 'RFC 9457 problem. Branch on `code`; `hint` says how to fix it; `errors` lists per-field problems.',
+      properties: {
+        code: { type: 'string', enum: Object.keys(CATALOG) }, title: { type: 'string' }, detail: { type: 'string' }, hint: { type: 'string' },
+        suggestion: { type: 'string' }, status: { type: 'integer' }, request_id: { type: 'string' },
+        errors: { type: 'array', items: { type: 'object', properties: { field: { type: 'string' }, rule: { type: 'string' }, message: { type: 'string' }, hint: { type: 'string' } } } }
+      }
+    }
+  };
+  const paths: Record<string, unknown> = {};
+  const problem = (description: string) => ({ description, content: { 'application/problem+json': { schema: { $ref: '#/components/schemas/Problem' } } } });
+  const errors = { '401': problem('Missing or invalid token'), '403': problem('Not allowed'), '409': problem('Conflict (unique value or still referenced)'), '422': problem('Validation failed; see errors[]') };
+
+  for (const spec of specs) {
+    const name = cap(spec.name);
+    const tenant = isTenant(spec);
+    const row: Record<string, unknown> = { id: { type: 'integer', readOnly: true } };
+    if (tenant) row.nexus_tenant_id = { type: 'string', format: 'uuid', readOnly: true, description: 'Owner tenant; set by Nexus from your token' };
+    row.nexus_user_id = { type: 'string', format: 'uuid', readOnly: true, description: 'Creator (Nexus user id); set by Nexus from your token' };
+    row.external_id = { type: ['string', 'null'], description: 'Your own identifier for this row (optional)' };
+    const input: Record<string, unknown> = { external_id: row.external_id };
+    for (const [field, f] of Object.entries(spec.fields)) { row[field] = fieldSchema(f); input[field] = fieldSchema(f); }
+    row.created_at = { type: 'string', format: 'date-time', readOnly: true };
+    row.updated_at = { type: 'string', format: 'date-time', readOnly: true };
+    schemas[name] = { type: 'object', description: spec.description, properties: row };
+    schemas[`${name}Input`] = { type: 'object', additionalProperties: false, properties: input, example: exampleInput(spec), ...(requiredFields(spec).length ? { required: requiredFields(spec) } : {}) };
+
+    const filters = ['id', ...Object.keys(spec.fields), 'created_at', 'updated_at'].map((field) => ({
+      name: field, in: 'query', required: false, schema: { type: 'string' }, description: `Filter: ${field}=eq.<value> (also neq, gt, gte, lt, lte, like, in.(a,b), is.null)`
+    }));
+    const list = [
+      { name: 'select', in: 'query', schema: { type: 'string' }, description: 'Columns, e.g. select=id,name' },
+      { name: 'order', in: 'query', schema: { type: 'string' }, description: 'e.g. order=created_at.desc' },
+      { name: 'limit', in: 'query', schema: { type: 'integer', maximum: 1000 }, description: 'Page size (server maximum 1000)' },
+      { name: 'offset', in: 'query', schema: { type: 'integer' } }
+    ];
+    const idParam = { name: 'id', in: 'query', required: true, schema: { type: 'string' }, description: 'Row to change, as id=eq.<id>' };
+    const body = { required: true, content: { 'application/json': { schema: { $ref: `#/components/schemas/${name}Input` } } } };
+    const rowsOf = { type: 'array', items: { $ref: `#/components/schemas/${name}` } };
+    paths[`/api/v1/data/${spec.name}`] = {
+      get: { operationId: `list${name}`, summary: `List ${spec.name}`, description: spec.description, parameters: [...list, ...filters], responses: { '200': { description: 'Rows (Content-Range header has the total when requested with Prefer: count=exact)', content: { 'application/json': { schema: rowsOf } } }, ...errors } },
+      post: { operationId: `create${name}`, summary: `Create ${spec.name}`, requestBody: body, responses: { '201': { description: 'The created row', content: { 'application/json': { schema: rowsOf } } }, ...errors } },
+      patch: { operationId: `update${name}`, summary: `Update ${spec.name}`, parameters: [idParam], requestBody: { ...body, content: { 'application/json': { schema: { type: 'object', properties: input } } } }, responses: { '200': { description: 'The updated rows', content: { 'application/json': { schema: rowsOf } } }, ...errors } },
+      delete: { operationId: `delete${name}`, summary: `Delete ${spec.name}`, parameters: [idParam], responses: { '204': { description: 'Deleted' }, ...errors } }
+    };
+  }
+
+  for (const d of exts) {
+    const roles = Array.isArray(d.role) ? d.role : [d.role];
+    const op: Record<string, unknown> = {
+      operationId: `x${d.route.replace(/[^a-z0-9]+(.)?/gi, (_m, c: string | undefined) => (c ?? '').toUpperCase())}${cap(d.method.toLowerCase())}`,
+      summary: d.summary, description: `${d.description ?? ''}\n\nCustom endpoint. Allowed roles: ${roles.join(', ')}.`.trim(),
+      responses: { '200': { description: 'The endpoint result', content: { 'application/json': { schema: d.output ?? {} } } }, ...errors }
+    };
+    if (d.method === 'GET') op.parameters = Object.entries((d.input?.properties as Record<string, unknown> | undefined) ?? {}).map(([name, schema]) => ({ name, in: 'query', required: ((d.input?.required as string[] | undefined) ?? []).includes(name), schema }));
+    else if (d.input) op.requestBody = { required: true, content: { 'application/json': { schema: d.input } } };
+    paths[`/api/v1/x${d.route}`] = { ...(paths[`/api/v1/x${d.route}`] as object | undefined), [d.method.toLowerCase()]: op };
+  }
+
+  return {
+    info: { title: 'Nexus API', version: '1', description: 'Generated from the stored models. Start with GET /api/v1/guide. Errors are problem+json with a hint.' },
+    servers: [{ url: serverUrl }],
+    security: [{ bearer: [] }],
+    paths,
+    components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } }, schemas }
+  };
+}
+
+const TS_TYPE: Record<string, string> = { integer: 'number', decimal: 'number', boolean: 'boolean', json: 'unknown' };
+const tsType = (f: FieldSpec): string => (f.ref !== undefined ? 'number' : f.type === 'enum' ? (f.values ?? []).map((v) => JSON.stringify(v)).join(' | ') || 'string' : (TS_TYPE[f.type ?? 'text'] ?? 'string'));
+
+// A dependency-free typed client (fetch only). Errors throw NexusError carrying the problem.
+export function buildClient(specsRaw: ModelSpec[]): string {
+  const specs = specsRaw.map(normalize);
+  const out: string[] = [`// Generated by Nexus from the stored models. Do not edit; fetch it again from /api/v1/client.ts.`, ''];
+  out.push(`export interface Problem { code: string; title: string; detail: string; hint: string; suggestion?: string; status?: number; request_id?: string; errors?: Array<{ field: string; rule?: string; message: string; hint?: string }> }`);
+  out.push(`export class NexusError extends Error { constructor(readonly problem: Problem) { super(\`\${problem.code}: \${problem.detail} (\${problem.hint})\`); } }`);
+  out.push(`export type Filter<T> = { [K in keyof T]?: string }; // e.g. { tier: 'eq.pro' }; see the guide for operators`);
+  out.push(`export interface ListOptions<T> { filter?: Filter<T>; select?: Array<keyof T & string>; order?: string; limit?: number; offset?: number }`, '');
+  for (const spec of specs) {
+    const name = cap(spec.name);
+    const required = new Set(requiredFields(spec));
+    out.push(`/** ${spec.description} */`, `export interface ${name} {`, `  id: number;`);
+    if (isTenant(spec)) out.push(`  nexus_tenant_id: string;`);
+    out.push(`  nexus_user_id: string;`);
+    out.push(`  external_id: string | null;`);
+    for (const [field, f] of Object.entries(spec.fields)) out.push(`  /** ${f.description} */`, `  ${field}${f.required ? '' : '?'}: ${tsType(f)}${f.required ? '' : ' | null'};`);
+    out.push(`  created_at: string;`, `  updated_at: string;`, `}`, '');
+    out.push(`export interface ${name}Input {`, `  external_id?: string;`);
+    for (const [field, f] of Object.entries(spec.fields)) out.push(`  ${field}${required.has(field) ? '' : '?'}: ${tsType(f)}${required.has(field) ? '' : ' | null'};`);
+    out.push(`}`, '');
+  }
+  out.push(`export function createClient(options: { baseUrl: string; token: string | (() => string | Promise<string>) }) {`);
+  out.push(`  async function call<T>(method: string, model: string, query: Record<string, string> = {}, body?: unknown): Promise<T> {`);
+  out.push(`    const token = typeof options.token === 'function' ? await options.token() : options.token;`);
+  out.push(`    const qs = new URLSearchParams(query).toString();`);
+  out.push(`    const res = await fetch(\`\${options.baseUrl}/api/v1/data/\${model}\${qs ? '?' + qs : ''}\`, {`);
+  out.push(`      method, headers: { authorization: \`Bearer \${token}\`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {})`);
+  out.push(`    });`);
+  out.push(`    if (!res.ok) throw new NexusError((await res.json()) as Problem);`);
+  out.push(`    return (res.status === 204 ? undefined : await res.json()) as T;`);
+  out.push(`  }`);
+  out.push(`  function query<T>(o: ListOptions<T> = {}): Record<string, string> {`);
+  out.push(`    return { ...(o.filter as Record<string, string> | undefined), ...(o.select ? { select: o.select.join(',') } : {}), ...(o.order ? { order: o.order } : {}), ...(o.limit !== undefined ? { limit: String(o.limit) } : {}), ...(o.offset !== undefined ? { offset: String(o.offset) } : {}) };`);
+  out.push(`  }`);
+  out.push(`  return {`);
+  for (const spec of specs) {
+    const name = cap(spec.name);
+    out.push(`    ${spec.name}: {`);
+    out.push(`      list: (options?: ListOptions<${name}>) => call<${name}[]>('GET', '${spec.name}', query(options)),`);
+    out.push(`      create: async (input: ${name}Input) => ((await call<${name}[]>('POST', '${spec.name}', {}, input))[0] as ${name}),`);
+    out.push(`      update: async (id: number, patch: Partial<${name}Input>) => ((await call<${name}[]>('PATCH', '${spec.name}', { id: \`eq.\${id}\` }, patch))[0] as ${name} | undefined),`);
+    out.push(`      remove: (id: number) => call<void>('DELETE', '${spec.name}', { id: \`eq.\${id}\` })`);
+    out.push(`    },`);
+  }
+  out.push(`  };`, `}`, '');
+  return out.join('\n');
+}
+
+export function buildGuide(specsRaw: ModelSpec[], baseUrl: string, development: boolean, exts: Declaration[] = []): string {
+  const specs = specsRaw.map(normalize);
+  const first = specs[0];
+  const lines: string[] = [
+    '# Nexus API guide', '',
+    'Nexus is a ready-made backend. You use it over HTTP; you do not run or change it. Every model below is a REST resource with validation, tenant isolation and audit built in.', '',
+    '## 0. What you produce: the manifest', '',
+    'Your deliverable is a **manifest**: a folder of plain files that, together with Nexus, is the complete application. You write it from the customer\'s needs, check it against Nexus, and commit it to a repo. A fresh Nexus plus the same folder rebuilds the same app.', '',
+    '```',
+    'my-app/',
+    '  nexus.manifest.json   {"name":"my-app","contract":1}  (app name and format version)',
+    '  models/<name>.json    one data model per file; <name> equals the model "name" (see section 5)',
+    '  tests/<name>.json     one saved test per file, with a "name" (see section 5)',
+    '  extensions/<name>.ts  optional custom endpoints in TypeScript (see section 6)',
+    '```',
+    '- **models** say what data the app has. Nexus builds tables, REST endpoints, permissions and tenant isolation from them; you cannot write SQL, grants or schema names.',
+    '- **tests** are requests with expected results, replayed on a throwaway copy of the database by every check. Always add tests for the behaviour the customer asked for, including tenant isolation.',
+    `- Loop: write the files, then \`nexus push <dir> --url ${baseUrl} --token <admin token> --mode check\` until \`ok\`, then \`--mode apply\`, then commit the folder. Use \`/api/v1/try\` to explore a request without storing anything, and turn good cases into tests.`,
+    '- Rules and event mappings are not part of the manifest yet; do not invent files for them.', '',
+    '## 1. Authenticate', '',
+    development
+      ? `Development: \`GET ${baseUrl}/api/v1/dev/token?role=web_user&scope=<tenant>\` returns \`{token}\`. Use a different \`scope\` to see tenant isolation. (Roles: web_user, integration, service.)`
+      : 'Send an access token from your identity provider (RS256/ES256 JWT; Nexus only verifies the signature). It must carry: `aud` = the configured audience, a role claim naming exactly one of web_user, integration, service, admin (default claim `roles`), and for web_user/integration a tenant claim (default `tenant`). Errors say which of these is missing.',
+    'Send it on every call: `Authorization: Bearer <token>`. The tenant comes from the token; never send `nexus_tenant_id` or `nexus_user_id`. Nexus maps the token\'s provider+`sub` to its own user id (a uuid, created on first sight); that id is what appears as the actor everywhere inside Nexus, so a provider only needs `sub` to be unique per provider.', '',
+    '## 2. Discover', '',
+    `- \`GET ${baseUrl}/api/v1/models\` lists models, fields, rules and endpoints.`,
+    `- \`GET ${baseUrl}/api/v1/openapi.json\` is the OpenAPI 3 document.`,
+    `- \`GET ${baseUrl}/api/v1/client.ts\` is a typed TypeScript client (fetch only). Prefer it for frontends.`,
+    `- \`GET ${baseUrl}/api/v1/problems\` lists every error code and its fix.`, '',
+    '## 3. Use', '',
+    'Per model: `GET /api/v1/data/<model>` (list), `POST` (create), `PATCH ?id=eq.<id>` (update), `DELETE ?id=eq.<id>`.',
+    '- Filter: `?tier=eq.pro` (operators: eq, neq, gt, gte, lt, lte, like, in.(a,b), is.null). Combine with `&`.',
+    '- Select columns: `?select=id,name`. Sort: `?order=created_at.desc`. Page: `?limit=20&offset=40` (max 1000 per request).',
+    '- Writes return the stored row. Send only declared fields (plus optional `external_id`); `id`, tenant and timestamps are set by Nexus.',
+    '- Related rows: embed them with `select`, e.g. `?select=title,comment(body)` (children), `/data/comment?select=body,ticket(title)` (parent), `comment(count)`; tenant isolation still applies.',
+    `- **Audit trail:** every create, read, update and delete (data API and extensions) is recorded automatically. \`GET ${baseUrl}/api/v1/audit?model=eq.ticket&row_id=eq.7&order=at.desc\` (same filters as data; fields: at, action, user_id, source, model, row_id, request_id, changes, meta). Updates store only changed fields (\`changes.old\`/\`changes.new\`); reads store ids and filter names, never values. Mark a field \`"classification": "sensitive"\` (or a whole model) and its values are stored as \`***\`. \`web_user\` sees its own actions; \`integration\` its tenant's. Kept 13 months.`,
+    `- **Use \`try\` first, always.** \`POST ${baseUrl}/api/v1/try\` with \`{"method":"POST","model":"<model>","query":"?limit=5","body":{...}}\` runs the request as the caller your token represents (its role and tenant), with all real rules (grants, tenancy, constraints), and rolls it back. You get \`would_succeed\` and either the result or the problem (rule that fired, request, caller and a \`hint\`), and nothing is stored. Experiment freely: no test data is left behind, and a failed attempt costs one call. Loop: try, read the problem, change the request or the model, try again. When a case behaves as intended, save it as a test in \`tests/*.json\` so \`check\` replays it on every change.`, ''
+  ];
+  if (first) {
+    lines.push(`Example (${first.name}):`, '```bash',
+      `curl -X POST ${baseUrl}/api/v1/data/${first.name} -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '${JSON.stringify(exampleInput(first))}'`,
+      `curl "${baseUrl}/api/v1/data/${first.name}?limit=10&order=created_at.desc" -H "Authorization: Bearer $TOKEN"`, '```', '');
+  }
+  lines.push('## 4. Errors', '',
+    'Every error is `application/problem+json`: `{code, title, detail, hint, suggestion?, location?, context?, errors?[{field, rule, message, hint}], request_id}`. Branch on `code`, show `errors[]` next to form fields, and follow `hint`.',
+    '- **What went wrong:** `code`, `detail`, `errors[]`. **Where:** `location` (`model`, `field`, `rule`, and for manifests `file`, `pointer`, `step`). **Context:** `context.request` (what you sent), `context.as` (role and tenant), `context.expected` vs `context.actual`, `context.field_spec` (the model rule that fired).',
+    'Statuses: 401 sign in, 403 not allowed, 404 unknown model (see `suggestion`), 409 duplicate/in use, 422 invalid value.', '',
+    '## 5. Define or change models (admin token)', '',
+    `Models are JSON specs (JSON Schema: ${baseUrl}/api/v1/model.schema.json). A model is \`{"name","description","tenancy":"tenant|global","fields":{...},"unique":[["a","b"]],"indexes":[["a"]]}\`. Field keywords: \`type\` (text, integer, decimal, boolean, date, timestamp, email, url, enum, json), \`ref\` (name of another model, a foreign key), \`onDelete\` (restrict|cascade|set null), \`required\`, \`default\`, \`unique\`, \`values\` (for enum), \`min\`, \`max\`, \`minLength\`, \`maxLength\`, \`pattern\`, \`precision\`, \`scale\`, \`examples\`, \`description\`. Every row also has \`id\`, \`external_id\` (your own optional identifier; do not declare it), \`nexus_tenant_id\` (the owning tenant, tenant models only) and \`nexus_user_id\` (the creating user), both uuids set by Nexus from your token and never writable, and timestamps. Use an admin token${development ? ` (\`GET ${baseUrl}/api/v1/dev/token?role=admin\`)` : ''}, then loop until \`ok\` is true:`,
+    `1. \`POST ${baseUrl}/api/v1/admin/plan\` with \`{"models":[<spec>, ...]}\`: returns the SQL and endpoints, changes nothing.`,
+    `2. \`POST ${baseUrl}/api/v1/admin/check\`: builds a throwaway copy of the current database, applies your change and runs generated tenant-isolation/permission tests. Fix every entry in \`problems[]\` (follow \`hint\`/\`suggestion\`) and repeat. Changes nothing.`,
+    `3. \`POST ${baseUrl}/api/v1/admin/apply\`: runs check, then applies the change atomically. The new endpoints, guide and client are available immediately.`,
+    'Submitted models replace stored models with the same name; other models are untouched. Adding models and safe changes (new optional fields, new fields with defaults) apply directly; removals and other destructive changes are refused. A refused request returns status 422.', '',
+    '### Your product is a manifest', '',
+    'Keep everything you create in a manifest directory and commit it: `nexus.manifest.json` (`{"name":"<app>","contract":1}`), `models/<name>.json` (one model per file) and `tests/<name>.json`. A fresh Nexus plus this manifest is the complete app.',
+    `Saved tests are request cases replayed by every check: \`{"description":"...","as":{"role":"web_user","scope":"acme"},"steps":[{"method":"POST","model":"customer","body":{...},"expect":{"ok":false,"code":"validation_failed","field":"tier"}}]}\`. Steps run in order in one rolled-back transaction; \`expect\` may hold \`ok\`, \`code\`, \`field\`, \`rows\`. Send them as \`"tests":[{"name":"customers", ...}]\` next to \`models\`; in a manifest directory it is one test per file, \`tests/<name>.json\`, with the same \`name\`. A step may set its own \`"as":{"role","scope"}\` (e.g. another tenant, to prove isolation: \`{"method":"GET","model":"ticket","as":{"scope":"other"},"expect":{"rows":0}}\`), and \`"save":"ticket"\` keeps the returned row so later steps can use \`"$ticket"\` (its id) or \`"$ticket.field"\` in the body or query (\`"ticket_id":"$ticket"\`).`,
+    `\`GET ${baseUrl}/api/v1/admin/manifest\` returns the current app as \`{files:{path:content}, hash}\`. CLI: \`nexus push <dir> --url ${baseUrl} --token <admin token> --mode check|apply\` and \`nexus pull <dir>\`.`,
+    'Push and pull keep `nexus.lock.json` in the folder (commit it): the service hash at the last sync. If the service changed since (someone applied directly), push stops with `manifest_drift` listing the differing files: run `nexus pull <dir>`, review the diff, and push again (`--force` overwrites the service).', '',
+    '## 6. Custom endpoints (extensions)', '',
+    'Use a model for data and CRUD. Write an extension only for logic a model cannot express (a calculation, a formatted answer, validation across inputs). An extension is one TypeScript file, `extensions/<name>.ts`, that default-exports `defineEndpoint(...)`; it becomes `<METHOD> /api/v1/x<route>` with auth, input validation and OpenAPI built in.',
+    '```ts',
+    "import { defineEndpoint } from '@nexus/sdk';",
+    'export default defineEndpoint({',
+    "  route: '/hello', method: 'POST', role: ['web_user'], summary: 'Greets someone',",
+    "  input: { type: 'object', required: ['name'], properties: { name: { type: 'string', minLength: 1 } } },",
+    "  output: { type: 'object', required: ['message'], properties: { message: { type: 'string' } } },",
+    "  handler: async (ctx, input) => {",
+    "    if (input.name === 'root') throw ctx.fail('x_name_reserved', 'That name is reserved', { hint: 'Use another name', field: 'name' });",
+    '    return { message: `Hello ${input.name}` };',
+    '  }',
+    '});',
+    '```',
+    `- Only \`@nexus/sdk\` can be imported (types: ${baseUrl}/api/v1/sdk.ts; declaration schema: ${baseUrl}/api/v1/extension.schema.json). No other packages, no network, no file access, no environment variables; a call is limited to 2 s by default (\`timeoutMs\`, max 10000), 128 MB and 1 MiB. Data access is only through \`ctx.db\` (next point).`,
+    "- **Data from an endpoint:** declare what it may touch with `access: { ticket: ['read', 'update'], comment: ['create'] }` (operations: read = list/get/count, create, update, delete = remove). No `access` means no `ctx.db`; check fails if it names an unknown model, and the plan lists it for review. Then `ctx.db.ticket.list({where:{status:'open'}, order:'created_at.desc', limit:50})`, `.get(id)`, `.count(where)`, `.create(values)`, `.update(id, patch)`, `.remove(id)`. Everything runs AS THE CALLER: the same tenant isolation, grants and constraints as the data API (another tenant's rows are invisible: get gives null, update/remove give not_found); `nexus_tenant_id` and `nexus_user_id` are set for you and cannot be written; a violated rule comes back as the usual problem. One call is ONE transaction: it commits when the handler returns a valid result and rolls back if it fails; use `ctx.tx(async ({db}) => ...)` for a part you want to recover from. Limits: 200 operations per call, 1000 rows per list (default 100). `try` runs on an empty scratch copy and never keeps anything; it reports `db.operations` and `db.writes`.",
+    '- `ctx.caller` is `{sub, role, scope, tenantId}` (`sub` and `tenantId` are Nexus ids); `throw ctx.fail(code, detail, {hint, field})` rejects with a clean problem (codes: validation_failed, conflict, permission_denied, not_found, or your own starting with `x_`); `ctx.log(...)` and `console.log` are returned by `try`.',
+    '- GET endpoints receive query-string values (numbers and booleans are converted per the input schema); other methods receive the JSON body.',
+    `- **Try it before deploying (admin token):** \`nexus try --file extensions/hello.ts --input-file in.json --as web_user:acme --url ${baseUrl} --token <admin token>\`, or over HTTP \`POST ${baseUrl}/api/v1/admin/try-extension\` with \`{"file":"extensions/hello.ts","source":"<the file text>","input":{...},"as":{"role":"web_user","scope":"acme"}}\`. It runs the unsaved file and returns \`ok\`, \`result\`, \`logs\`, \`duration_ms\` and \`problems[]\` with TypeScript line numbers and hints. Nothing is stored. Fix and repeat; it takes well under a second.`,
+    `- **Save a test:** a test file is \`{"description":"...","steps":[...]}\` (the file name is its name; over HTTP send \`{"name":"hello", ...}\`). Endpoint steps look like \`{"endpoint":"/hello","method":"POST","input":{"name":"Ada"},"expect":{"ok":true,"body":{"message":"Hello Ada"}}}\` (\`expect.body\` matches as a subset; for failures use \`"ok":false,"code":"x_name_reserved"\`; \`"as":{"role":"web_user","scope":"acme"}\` sets the caller). Every check runs them.`,
+    `- **Deploy:** put the file in the manifest folder and push with the CLI (\`--mode check\`, then \`--mode apply\`), or over HTTP \`POST ${baseUrl}/api/v1/admin/check\` then \`/apply\` with \`{"extensions":{"extensions/hello.ts":"<file text>"},"tests":[{"name":"hello","steps":[...]}]}\`; \`models\` may be omitted. Apply only adds or replaces extensions; it does not delete one.`,
+    '- Live calls return clean problems without stack traces; reproduce a failure with `nexus try --file` to get source lines.', '',
+    '## 7. Models', '');
+  for (const spec of specs) {
+    lines.push(`### ${spec.name}${isTenant(spec) ? '' : ' (shared, read-only)'}`, spec.description, '');
+    for (const [field, f] of Object.entries(spec.fields)) {
+      const rules = [f.ref ? `reference to ${f.ref}` : f.type, f.required ? (f.default === undefined ? 'required' : `default ${JSON.stringify(f.default)}`) : 'optional', f.unique ? 'unique' : '', f.values ? `one of ${f.values.join('|')}` : '', f.min !== undefined ? `min ${f.min}` : '', f.max !== undefined ? `max ${f.max}` : ''].filter(Boolean).join(', ');
+      lines.push(`- \`${field}\` (${rules}): ${f.description}`);
+    }
+    lines.push('');
+  }
+  if (!specs.length) lines.push('No models are defined yet.', '');
+  if (exts.length) {
+    lines.push('## 8. Deployed custom endpoints', '');
+    for (const d of exts) lines.push(`- \`${d.method} ${baseUrl}/api/v1/x${d.route}\` (${(Array.isArray(d.role) ? d.role : [d.role]).join(', ')}): ${d.summary}`);
+    lines.push('');
+  }
+  return lines.join('\n');
+}

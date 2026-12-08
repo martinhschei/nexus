@@ -1,0 +1,29 @@
+{
+  "name": "nexus",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "db:init": "tsx src/db-init.ts",
+    "nexus": "tsx src/cli.ts",
+    "test": "node --import tsx --test --test-concurrency=1 src/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "stack:up": "docker compose --env-file config/stack.env up --build -d db db-init",
+    "stack:down": "docker compose --env-file config/stack.env down",
+    "stack:logs": "docker compose --env-file config/stack.env logs -f"
+  },
+  "dependencies": {
+    "ajv": "^8.20.0",
+    "esbuild": "^0.28.2",
+    "pg": "^8.13.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/pg": "^8.11.11",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

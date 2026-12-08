@@ -1,0 +1,1 @@
+{"name":"customer","description":"A company we do business with","fields":{"name":{"type":"text","description":"Company name","required":true,"examples":["Acme"]},"email":{"type":"email","description":"Billing contact","unique":true},"tier":{"type":"enum","values":["free","pro"],"default":"free","description":"Plan tier"}}}

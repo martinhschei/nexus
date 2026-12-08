@@ -1,0 +1,20 @@
+{
+  "classification": "internal",
+  "description": "An invoice sent to a customer",
+  "fields": {
+    "amount": {
+      "default": 0,
+      "description": "Amount in cents",
+      "min": 0,
+      "type": "integer"
+    },
+    "customer": {
+      "description": "Billed customer",
+      "onDelete": "restrict",
+      "ref": "customer",
+      "required": true
+    }
+  },
+  "name": "invoice",
+  "tenancy": "tenant"
+}

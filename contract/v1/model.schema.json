@@ -1,0 +1,51 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://nexus.dev/contract/v1/model.schema.json",
+  "title": "Nexus model spec (models/<name>.json)",
+  "description": "Editor aid only. `nexus check` is the authority and gives hints this schema cannot.",
+  "type": "object",
+  "required": ["name", "description", "fields"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,23}$", "description": "Must equal the file name." },
+    "description": { "type": "string", "minLength": 1 },
+    "tenancy": { "enum": ["tenant", "global"], "default": "tenant" },
+    "classification": { "enum": ["public", "internal", "personal", "sensitive"], "default": "internal" },
+    "fields": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_]{0,23}$" },
+      "additionalProperties": { "$ref": "#/definitions/field" }
+    },
+    "unique": { "type": "array", "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 } },
+    "indexes": { "type": "array", "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 } }
+  },
+  "definitions": {
+    "field": {
+      "type": "object",
+      "required": ["description"],
+      "additionalProperties": false,
+      "description": "Set exactly one of type or ref.",
+      "properties": {
+        "type": { "enum": ["text", "integer", "decimal", "boolean", "date", "timestamp", "email", "url", "enum", "json"] },
+        "ref": { "type": "string", "description": "Name of another model." },
+        "onDelete": { "enum": ["restrict", "cascade", "set null"], "default": "restrict" },
+        "description": { "type": "string", "minLength": 1 },
+        "required": { "type": "boolean" },
+        "default": {},
+        "unique": { "type": "boolean" },
+        "values": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "minLength": { "type": "integer", "minimum": 0 },
+        "maxLength": { "type": "integer", "minimum": 1 },
+        "pattern": { "type": "string", "description": "PostgreSQL regular expression." },
+        "precision": { "type": "integer" },
+        "scale": { "type": "integer" },
+        "classification": { "enum": ["public", "internal", "personal", "sensitive"] },
+        "examples": { "type": "array", "description": "First example is used for generated tests." },
+        "unit": { "type": "string" }
+      }
+    }
+  }
+}

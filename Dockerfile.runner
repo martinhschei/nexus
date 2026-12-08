@@ -1,0 +1,8 @@
+# Extension runner: no dependencies, no build tooling, no secrets. Runs as the unprivileged `node` user.
+FROM node:22-alpine3.22
+
+WORKDIR /runner
+COPY runner/ ./
+USER node
+EXPOSE 8082
+CMD ["node", "--permission", "--allow-worker", "--allow-fs-read=/runner", "--disable-warning=SecurityWarning", "server.mjs"]

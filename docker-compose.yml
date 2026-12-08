@@ -1,0 +1,120 @@
+services:
+  db:
+    image: postgres:17-alpine
+    command: ["postgres", "-c", "listen_addresses=*", "-c", "summarize_wal=on", "-c", "hba_file=/etc/postgresql/pg_hba.conf"]
+    # Each service gets only the secrets it needs (values come from `--env-file config/stack.env`).
+    environment:
+      POSTGRES_DB: nexus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d nexus"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # One-shot bootstrap: cluster roles, then framework migrations (and project migrations once a project is mounted).
+  db-init:
+    build: .
+    image: nexus-platform:dev
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_HOST: db
+      PLATFORM_MODE: ${PLATFORM_MODE:-production}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      PLATFORM_DB_PASSWORD: ${PLATFORM_DB_PASSWORD}
+      POSTGREST_DB_PASSWORD: ${POSTGREST_DB_PASSWORD}
+      BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD}
+      MODELER_DB_PASSWORD: ${MODELER_DB_PASSWORD}
+    restart: "no"
+
+  # Not published to the host: only the api gateway talks to it. Exposes the `api` schema only; no anonymous role.
+  postgrest:
+    image: postgrest/postgrest:v12.2.12
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${POSTGREST_DB_PASSWORD}@db:5432/nexus
+      PGRST_DB_SCHEMAS: api
+      PGRST_DB_PRE_REQUEST: api.request_context
+      PGRST_DB_MAX_ROWS: "1000"
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+      PGRST_DB_CHANNEL_ENABLED: "true"
+      PGRST_DB_TX_END: commit-allow-override
+    restart: unless-stopped
+
+  # Runs extension code. No secrets, no database credentials, read-only filesystem, no capabilities, and only
+  # on the internal `sandbox` network (no route to the internet). Only the api and modeler services can call it.
+  runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.runner
+    image: nexus-runner:dev
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 128
+    networks: [sandbox]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8082/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # Internal only: applies model changes with its own limited DB role (creates objects in app/api, creates scratch databases; not a superuser).
+  modeler:
+    build: .
+    image: nexus-platform:dev
+    command: ["node", "--import", "tsx", "src/admin-server.ts"]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      DB_HOST: db
+      PORT: "8081"
+      NEXUS_TEMPLATE_DB: nexus_template_modeler
+      PLATFORM_MODE: ${PLATFORM_MODE:-production}
+      MODELER_DB_PASSWORD: ${MODELER_DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      RUNNER_URL: http://runner:8082
+    networks: [default, sandbox]
+    restart: unless-stopped
+
+  # The only public entry point: auth, routing to PostgREST, problem+json errors.
+  api:
+    build: .
+    image: nexus-platform:dev
+    command: ["node", "--import", "tsx", "src/gateway.ts"]
+    depends_on:
+      - postgrest
+      - modeler
+    environment:
+      DB_HOST: db
+      POSTGREST_URL: http://postgrest:3000
+      AUTH_PROVIDERS: ${AUTH_PROVIDERS:-}
+      PLATFORM_MODE: ${PLATFORM_MODE:-production}
+      PLATFORM_DB_PASSWORD: ${PLATFORM_DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      RUNNER_URL: http://runner:8082
+    networks: [default, sandbox]
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    name: ${POSTGRES_DATA_VOLUME:-nexus_postgres_data}
+
+networks:
+  sandbox:
+    internal: true
