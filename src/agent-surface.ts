@@ -208,6 +208,7 @@ export function buildGuide(specsRaw: ModelSpec[], baseUrl: string, development: 
     `- \`GET ${baseUrl}/api/v1/client.ts\` is a typed TypeScript client (fetch only). Prefer it for frontends.`,
     `- \`GET ${baseUrl}/api/v1/problems\` lists every error code and its fix.`, '',
     '## 3. Use', '',
+    '**Query with the data API first, before you write any custom endpoint.** Every model already has list, get, create, update and delete, with filters, sorting, paging, column selection and embedded related rows. Rows are limited to the tenant and to the model\'s `access` rules by the database, so most "give me my X with its Y" needs are one request: `GET /api/v1/data/todo?select=*,todo_read(*)&order=created_at.desc`. Test the query with `/api/v1/try` (or `as.user` saved tests) and save it as a test. Write an extension only if the result cannot be expressed this way (computation, several writes that must succeed together, calls to other systems), and say in its `description` why the data API was not enough. The frontend can call the data API directly; no endpoint is needed for it.', '',
     'Per model: `GET /api/v1/data/<model>` (list), `POST` (create), `PATCH ?id=eq.<id>` (update), `DELETE ?id=eq.<id>`.',
     '- Filter: `?tier=eq.pro` (operators: eq, neq, gt, gte, lt, lte, like, in.(a,b), is.null). Combine with `&`.',
     '- Select columns: `?select=id,name`. Sort: `?order=created_at.desc`. Page: `?limit=20&offset=40` (max 1000 per request).',

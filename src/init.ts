@@ -64,6 +64,9 @@ nexus pull .                  # bring the service state back if push reports man
 \`\`\`
 The CLI finds the service from \`.nexus.json\` and gets a development token itself. Add \`--json\` for machine-readable output.
 
+## Query the data API before writing any endpoint
+Every model already has list, get, create, update and delete with filters, sorting, paging, column selection and embedded related rows, for example \`GET /api/v1/data/todo?select=*,todo_read(*)&order=created_at.desc\`. The database limits rows to the tenant and the model's \`access\` rules. Try the query with \`POST /api/v1/try\`, then save it as a test in \`tests/\`. Write an extension only for what a query cannot express (computation, several writes that must succeed together, other systems), and say why in its \`description\`.
+
 ## Reading errors
 Every problem has \`code\`, \`detail\`, \`hint\` (the exact change to make) and often \`suggestion\` (did you mean) and \`location\` (file and pointer). Follow the hint, then run the loop again.
 
