@@ -39,11 +39,14 @@ export interface GatewayOptions {
   recordRead?: (event: ReadEvent) => Promise<void>;
   /** Live updates (GET /api/v1/stream); without it the stream routes do not exist. */
   stream?: StreamHub;
+  /** Trusted event publishing (POST /api/v1/events); without it the route does not exist. */
+  publishEvent?: (event: { tenant: string; room: string; type: string; data: Record<string, unknown> }) => Promise<number>;
 }
 
 const DATA_ROLES = ['web_user', 'integration', 'service'];
 const ROLES = [...DATA_ROLES, 'admin'];
 const METHODS = ['GET', 'HEAD', 'POST', 'PATCH', 'DELETE'];
+const PUBLISH_PER_MINUTE = 120;
 const MAX_BODY = 1024 * 1024;
 const FORWARD = ['authorization', 'content-type', 'accept', 'prefer', 'range'];
 
@@ -115,6 +118,7 @@ async function streamRoute(req: http.IncomingMessage, url: URL, path: string, bo
 }
 
 export function createGateway(options: GatewayOptions): http.Server {
+  const publishRate = new Map<string, { at: number; n: number }>();
   let cache: { at: number; specs: ModelSpec[] } | undefined;
   const specs = async (): Promise<ModelSpec[]> => {
     if (!cache || Date.now() - cache.at > 2000) cache = { at: Date.now(), specs: await options.loadSpecs() };
@@ -166,6 +170,35 @@ export function createGateway(options: GatewayOptions): http.Server {
     if (page && (options.development || user || path === '/llms.txt')) return page();
 
     if (options.stream && (path === '/api/v1/stream' || path === '/api/v1/stream/ticket')) return streamRoute(req, url, path, body, user, auth.problem, options.stream);
+
+    if (path === '/api/v1/events' && options.publishEvent) {
+      if (req.method !== 'POST') return fail({ ...problem('validation_failed', 'Use POST', 'POST /api/v1/events with {"tenant":"acme","room":"project:7","type":"import.finished","data":{}}'), status: 405 });
+      if (!user) return fail(auth.problem as Problem);
+      const role = String(user.role);
+      if (role !== 'admin' && role !== 'service') return fail(problem('permission_denied', 'Only admin or service tokens can publish events', 'Users cannot publish. Emit events from the model (stream.emit) or from an endpoint (ctx.emit), or call this with a service token from your backend'));
+      const now = Date.now();
+      const key = (user as NexusUser).id;
+      const bucket = publishRate.get(key);
+      if (!bucket || now - bucket.at > 60_000) publishRate.set(key, { at: now, n: 1 });
+      else if (++bucket.n > PUBLISH_PER_MINUTE) return fail({ ...problem('too_many_events', `More than ${PUBLISH_PER_MINUTE} events per minute`, 'Slow down or batch the information into fewer events'), status: 429 });
+      if (body.length > 16_384) return fail({ ...problem('validation_failed', 'The body is too large', 'Event data may be at most 8 KB'), status: 413 });
+      let input: { tenant?: unknown; room?: unknown; type?: unknown; data?: unknown };
+      try { input = JSON.parse(body.toString('utf8') || '{}'); } catch { return fail(problem('validation_failed', 'Body is not valid JSON', 'Send {"tenant":"acme","room":"project:7","type":"import.finished","data":{}}')); }
+      for (const f of ['tenant', 'room', 'type'] as const) {
+        if (typeof input[f] !== 'string' || !input[f]) return fail(problem('validation_failed', `Missing "${f}"`, f === 'tenant' ? 'The tenant key: the scope identifier the tenant signs in with' : f === 'room' ? 'A room is <model>:<id>, "tenant" or "user:<id>"' : 'An event name like import.finished', { location: { pointer: `/${f}` } }));
+      }
+      if (input.data !== undefined && (typeof input.data !== 'object' || input.data === null || Array.isArray(input.data))) return fail(problem('validation_failed', 'data must be an object', 'Send "data": {"key": "value"}', { location: { pointer: '/data' } }));
+      if (JSON.stringify(input.data ?? {}).length > 8192) return fail({ ...problem('validation_failed', 'data is larger than 8 KB', 'Send a small notice; clients refetch the details'), status: 413 });
+      try {
+        const id = await options.publishEvent({ tenant: input.tenant as string, room: input.room as string, type: input.type as string, data: (input.data ?? {}) as Record<string, unknown> });
+        return json(201, { id, room: input.room, type: input.type, source: 'api' });
+      } catch (e) {
+        const code = (e as { code?: string }).code;
+        if (code === '22023') return fail({ ...problem('validation_failed', (e as Error).message, 'Event names look like import.finished; rooms look like project:7, tenant or user:<id>'), status: 422 });
+        if (code === 'P0002') return fail(problem('not_found', (e as Error).message, 'Check the tenant key and that the row the room names exists in that tenant'));
+        throw e;
+      }
+    }
 
     const needsAuth = path.startsWith('/api/v1/');
     if (needsAuth && !user) return fail(auth.problem as Problem);
@@ -384,6 +417,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     runnerUrl: env.RUNNER_URL ?? 'http://runner:8082',
     extensionDb: pooledProvider(extensionPool, loadModelSpecs),
     stream,
+    publishEvent: async (e) => Number((await extensionPool.query('SELECT events.publish_api($1, $2, $3, $4::jsonb) AS id', [e.tenant, e.room, e.type, JSON.stringify(e.data)])).rows[0].id),
     recordRead: (event) => recordRead(extensionPool, event),
     loadExtensions: () => withClient(connectionConfig('platform', env.PLATFORM_DB_PASSWORD as string), async (client) =>
       (await client.query('SELECT name, bundle, declaration FROM core.extensions ORDER BY name')).rows.map((r) => ({ name: r.name as string, file: `extensions/${r.name as string}.ts`, source: '', bundle: r.bundle as string, declaration: r.declaration })) as StoredExtension[]),

@@ -41,7 +41,7 @@ before(async () => {
   pool = new pg.Pool({ ...config, max: 10 });
   hub = createStreamHub({ pool, listen: async () => { const c = new pg.Client(config); await c.connect(); return c; }, loadSpecs: async () => specs, tickMs: 50 });
   await hub.start();
-  server = createGateway({ postgrestUrl: 'http://127.0.0.1:1', jwtSecret: 'x'.repeat(40), development: true, loadSpecs: async () => specs, resolveUser, stream: hub });
+  server = createGateway({ postgrestUrl: 'http://127.0.0.1:1', jwtSecret: 'x'.repeat(40), development: true,   loadSpecs: async () => specs, resolveUser, stream: hub, publishEvent: async (e) => Number((await pool.query('SELECT events.publish_api($1, $2, $3, $4::jsonb) AS id', [e.tenant, e.room, e.type, JSON.stringify(e.data)])).rows[0].id) });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
@@ -118,6 +118,26 @@ function listen(path: string, headers: Record<string, string>): Promise<Listener
 const auth = async (sub: string, tenant = 'acme') => ({ authorization: `Bearer ${await token(sub, tenant)}` });
 
 describe('live stream', () => {
+  it('a service token publishes into a room; users and unknown rooms are refused', async () => {
+    const project = await insert('alice', 'acme', 'project', { title: 'P' });
+    const stream = await listen(`/api/v1/stream?room=project:${project}`, await auth('alice'));
+    const service = ((await (await fetch(`${base}/api/v1/dev/token?role=service&sub=backend`)).json()) as { token: string }).token;
+    const publish = (tokenValue: string, body: unknown) => fetch(`${base}/api/v1/events`, { method: 'POST', headers: { authorization: `Bearer ${tokenValue}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const ok = await publish(service, { tenant: 'acme', room: `project:${project}`, type: 'import.finished', data: { rows: 3 } });
+    assert.equal(ok.status, 201);
+    const frame = await stream.waitFor((f) => f.event === 'import.finished');
+    assert.equal(frame.data.source, 'api');
+    assert.deepEqual(frame.data.data, { rows: 3 });
+    stream.close();
+    assert.equal((await publish(await token('alice', 'acme'), { tenant: 'acme', room: 'tenant', type: 'import.finished' })).status, 403);
+    assert.equal((await publish(service, { tenant: 'acme', room: 'project:999999', type: 'import.finished' })).status, 404);
+    assert.equal((await publish(service, { tenant: 'nobody', room: 'tenant', type: 'import.finished' })).status, 404);
+    assert.equal((await publish(service, { tenant: 'acme', room: 'tenant', type: 'Bad' })).status, 422);
+    assert.equal((await publish(service, { tenant: 'acme', room: 'tenant', type: 'a.b', data: { x: 'y'.repeat(9000) } })).status, 413);
+    const other = await insert('bob', 'globex', 'project', { title: 'Other' });
+    assert.equal((await publish(service, { tenant: 'acme', room: `project:${other}`, type: 'import.finished' })).status, 404, 'a room of another tenant does not exist for this tenant');
+  });
+
   it('delivers named events sent by the system, to the room, with only the declared data', async () => {
     const shipment = await insert('alice', 'acme', 'shipment', { status: 'packing' });
     const stream = await listen(`/api/v1/stream?room=shipment:${shipment}`, await auth('alice'));

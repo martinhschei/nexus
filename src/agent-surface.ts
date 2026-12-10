@@ -121,6 +121,11 @@ export function buildOpenApi(specsRaw: ModelSpec[], serverUrl: string, exts: Dec
     requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['rooms'], properties: { rooms: { type: 'array', items: { type: 'string' } } } } } } },
     responses: { '200': { description: 'Ticket valid for 30 seconds', content: { 'application/json': { schema: { type: 'object', properties: { ticket: { type: 'string' }, expires_in: { type: 'integer' }, use: { type: 'string' } } } } } }, ...errors }
   } };
+  paths['/api/v1/events'] = { post: {
+    operationId: 'publishEvent', summary: 'Publish a named event into a room (service or admin token only)',
+    requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['tenant', 'room', 'type'], properties: { tenant: { type: 'string', description: 'Scope identifier of the tenant' }, room: { type: 'string', description: '<model>:<id>, tenant or user:<id>' }, type: { type: 'string', description: 'Event name like import.finished' }, data: { type: 'object', description: 'At most 8 KB' } } } } } },
+    responses: { '201': { description: 'Published', content: { 'application/json': { schema: { type: 'object', properties: { id: { type: 'integer' }, room: { type: 'string' }, type: { type: 'string' }, source: { type: 'string' } } } } } }, ...errors }
+  } };
 
   for (const d of exts) {
     const roles = Array.isArray(d.role) ? d.role : [d.role];
@@ -274,7 +279,7 @@ const LIVE_GUIDE = (baseUrl: string): string[] => [
   'Do not write an extension or polling for this.', '',
   '**Named events (system-sent).** Row events say "something changed". When the app needs to say something specific ("task completed", "order shipped"), declare a named event in `stream.emit`; Nexus sends it when the change matches, with no code:',
   '`"stream": {"emit": [{"name": "task.completed", "on": "update", "when": "old.status <> \'done\' AND new.status = \'done\'", "room": {"ref": "project"}, "data": ["title", "status"]}]}` (`rooms` may then be omitted).',
-  '`name`: `<thing>.<what happened>`, lower case, not `<this model>.created|updated|deleted`. `on`: `create`, `update` or `delete`. `when` (optional): a condition on this one row, written with `old.<field>` and `new.<field>` (`old` does not exist on create, `new` not on delete; no subqueries). `room`: same choices as `rooms`. `data`: the fields to include (default none; never sensitive fields). Subscribers receive `event: task.completed`, `data: {type, room, model, id, source: "system", data: {title, status}}`. **Every member of the room receives `data`**, so list only fields all of them may see (it is not filtered per person like `row`). For anything a condition on one row cannot say, use an extension (`ctx.emit`). Users cannot publish events.', ''
+  '`name`: `<thing>.<what happened>`, lower case, not `<this model>.created|updated|deleted`. `on`: `create`, `update` or `delete`. `when` (optional): a condition on this one row, written with `old.<field>` and `new.<field>` (`old` does not exist on create, `new` not on delete; no subqueries). `room`: same choices as `rooms`. `data`: the fields to include (default none; never sensitive fields). Subscribers receive `event: task.completed`, `data: {type, room, model, id, source: "system", data: {title, status}}`. **Every member of the room receives `data`**, so list only fields all of them may see (it is not filtered per person like `row`). For anything a condition on one row cannot say, use an extension (`ctx.emit`). Users cannot publish events. A trusted backend (cron job, webhook receiver) can publish with a `service` or `admin` token: `POST /api/v1/events {"tenant":"<scope identifier>","room":"project:7","type":"import.finished","data":{}}` (data max 8 KB, 120 per minute, the room must exist in that tenant).', ''
 ];
 
 export function buildGuide(specsRaw: ModelSpec[], baseUrl: string, development: boolean, exts: Declaration[] = []): string {

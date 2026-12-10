@@ -104,7 +104,7 @@ export function createAuthenticator(options: AuthOptions) {
     const resolved = options.resolveUser ? await options.resolveUser(identity) : { id: `${identity.provider}:${identity.sub}`, disabled: false };
     if (resolved.disabled) return forbid('This user has been disabled', 'Ask an administrator to re-enable the account');
     if (resolved.tenantDisabled) return forbid('This tenant has been disabled', 'Ask an administrator to re-enable the tenant');
-    if (resolved.tenantMismatch) return forbid('This user belongs to a different tenant than the token claims', 'A user belongs to one tenant; check the tenant claim your identity provider puts in the token');
+    if (resolved.tenantMismatch) return forbid('This user belongs to a different tenant than the token claims', 'A user belongs to one tenant; check the tenant claim your identity provider puts in the token. In development, this `sub` was already used with another `scope`: use a new unique `sub` (e.g. a random suffix) for each tenant you test with');
     return { user: { id: resolved.id, external: identity, provider: identity.provider, role, source, ...(scope ? { scope } : {}), ...(resolved.tenantId ? { tenantId: resolved.tenantId } : {}), ...(identity.email ? { email: identity.email } : {}), ...(identity.name ? { name: identity.name } : {}) } };
   }
 
