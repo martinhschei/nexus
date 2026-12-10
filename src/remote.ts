@@ -64,9 +64,9 @@ export async function pushManifest(dir: string, url: string, token: string, mode
 }
 
 // Runs an UNSAVED extension file once on the service and returns result, logs and problems. Nothing is stored.
-export async function tryExtensionRemote(file: string, url: string, token: string, input: unknown, as?: { role?: string; scope?: string }): Promise<TryExtensionResult> {
+export async function tryExtensionRemote(file: string, url: string, token: string, input: unknown, as?: { role?: string; scope?: string }, mocks: { fetch_mocks?: unknown[]; secrets?: Record<string, string> } = {}): Promise<TryExtensionResult> {
   const source = await readFile(file, 'utf8');
-  const res = await fetch(`${base(url)}/api/v1/admin/try-extension`, { method: 'POST', headers: headers(token), body: JSON.stringify({ file: file.replace(/\\/g, '/'), source, input, ...(as ? { as } : {}) }) });
+  const res = await fetch(`${base(url)}/api/v1/admin/try-extension`, { method: 'POST', headers: headers(token), body: JSON.stringify({ file: file.replace(/\\/g, '/'), source, input, ...(as ? { as } : {}), ...mocks }) });
   const data = await res.json() as TryExtensionResult | Problem;
   return 'problems' in data ? data : { ok: false, problems: [data], logs: [], duration_ms: 0, as: { role: as?.role ?? 'web_user' } };
 }

@@ -16,7 +16,8 @@ import { parseProviders, createAuthenticator, internalToken, type AuthProvider, 
 import { enrich, translatePgError, type RequestContext } from './translate.js';
 import { invokeEndpoint } from './extensions.js';
 import { recordRead, type ReadEvent } from './audit.js';
-import { pooledProvider, type DbProvider } from './ext-db.js';
+import { readSecret, secretsKey } from './secrets.js';
+ import { pooledProvider, type DbProvider } from './ext-db.js';
 import pg from 'pg';
 import type { StoredExtension } from './admin.js';
 import type { StreamHub } from './stream.js';
@@ -36,6 +37,7 @@ export interface GatewayOptions {
   modelerUrl?: string;
   /** Database access for extensions (ctx.db); without it extensions that declare access cannot run. */
   extensionDb?: DbProvider;
+  readSecret?: (tenantId: string, name: string) => Promise<string | undefined>;
   recordRead?: (event: ReadEvent) => Promise<void>;
   /** Live updates (GET /api/v1/stream); without it the stream routes do not exist. */
   stream?: StreamHub;
@@ -209,7 +211,7 @@ export function createGateway(options: GatewayOptions): http.Server {
 
     if (path.startsWith('/api/v1/admin/')) {
       if (!options.modelerUrl) return fail(problem('not_found', 'Model administration is not enabled', 'Start the modeler service'));
-      const upstream = await fetch(`${options.modelerUrl}${path}`, {
+      const upstream = await fetch(`${options.modelerUrl}${path}${url.search}`, {
         method: req.method as string,
         headers: { authorization: asInternal(user as NexusUser, req, 'admin'), 'content-type': 'application/json' },
         ...(req.method === 'POST' ? { body: new Uint8Array(body) } : {})
@@ -281,7 +283,7 @@ export function createGateway(options: GatewayOptions): http.Server {
       }
       if (!options.runnerUrl) return fail(problem('extension_failed', 'No runner is configured', 'Start the runner service'));
       const scope = (user as NexusUser).scope;
-      const run = await invokeEndpoint({ runnerUrl: options.runnerUrl, file: found.file, bundle: { code: found.bundle }, declaration: found.declaration, input, caller: { sub: (user as NexusUser).id, role, ...(scope ? { scope } : {}), ...((user as NexusUser).tenantId ? { tenantId: (user as NexusUser).tenantId } : {}) }, requestId: String(req.headers['x-request-id']), ...(options.extensionDb ? { db: options.extensionDb } : {}) });
+      const run = await invokeEndpoint({ runnerUrl: options.runnerUrl, file: found.file, bundle: { code: found.bundle }, declaration: found.declaration, input, caller: { sub: (user as NexusUser).id, role, ...(scope ? { scope } : {}), ...((user as NexusUser).tenantId ? { tenantId: (user as NexusUser).tenantId } : {}) }, requestId: String(req.headers['x-request-id']), outbound: { mode: 'live', approved: found.approved ?? [], ...(options.readSecret ? { readSecret: options.readSecret } : {}) }, ...(options.extensionDb ? { db: options.extensionDb } : {}) });
       if (run.ok) return { status: 200, body: JSON.stringify(run.result ?? null), headers: { 'x-extension-ms': String(run.duration_ms) } };
       // Live calls never expose stacks or logs; `nexus try --file` shows those with source lines.
       const { context: _context, ...p } = run.problems[0] as Problem;
@@ -421,11 +423,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     modelerUrl: env.MODELER_URL ?? 'http://modeler:8081',
     runnerUrl: env.RUNNER_URL ?? 'http://runner:8082',
     extensionDb: pooledProvider(extensionPool, loadModelSpecs),
+    readSecret: (tenantId, name) => readSecret(extensionPool, secretsKey(env), tenantId, name),
     stream,
     publishEvent: async (e) => Number((await extensionPool.query('SELECT events.publish_api($1, $2, $3, $4::jsonb) AS id', [e.tenant, e.room, e.type, JSON.stringify(e.data)])).rows[0].id),
     recordRead: (event) => recordRead(extensionPool, event),
     loadExtensions: () => withClient(connectionConfig('platform', env.PLATFORM_DB_PASSWORD as string), async (client) =>
-      (await client.query('SELECT name, bundle, declaration FROM core.extensions ORDER BY name')).rows.map((r) => ({ name: r.name as string, file: `extensions/${r.name as string}.ts`, source: '', bundle: r.bundle as string, declaration: r.declaration })) as StoredExtension[]),
+      (await client.query('SELECT name, bundle, declaration, approved_fetch FROM core.extensions ORDER BY name')).rows.map((r) => ({ name: r.name as string, file: `extensions/${r.name as string}.ts`, source: '', bundle: r.bundle as string, declaration: r.declaration, approved: r.approved_fetch })) as StoredExtension[]),
     development,
     loadSpecs: () => withClient(connectionConfig('platform', env.PLATFORM_DB_PASSWORD as string), async (client) =>
       (await client.query('SELECT spec FROM core.models ORDER BY name')).rows.map((r) => r.spec as ModelSpec))

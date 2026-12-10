@@ -78,5 +78,5 @@ Extensions deploy with the manifest: `apply` checks, then stores the code with a
 
 - Protected models (writes only through extensions), `nexus types` (typed `ctx.db`), `seed` data for `try`, the audit trail of every write.
 - Hooks before and after writes, `ctx.emit` and events (need the outbox), scheduled jobs.
-- `ctx.fetch` to declared hosts and `ctx.secret`.
+- (Done) `ctx.fetch` to declared hosts and `ctx.secret`: hosts are declared in the extension (`fetch: [...]`) and approved by a human on apply (`accept: ["fetch:<host>"]`); the host makes the call, https only, no private addresses, max 5 calls/request. Secrets are per tenant, set through `POST /api/v1/admin/secrets`, encrypted in the application (AES-256-GCM, key from `SECRETS_KEY`, default derived from `JWT_SECRET`), never exported. `try` and saved tests use `fetch_mocks` and never reach the network.
 - npm dependencies from an allowlist.

@@ -8,6 +8,7 @@ import { translatePgError } from './translate.js';
 import { loadSpecs, canonical, type LoadedSpec, type ModelSpec } from './models/spec.js';
 import { attempt, identity, outboxMark, outboxSince, type Role } from './models/tests.js';
 import { qi } from './models/compile.js';
+import type { FetchMock } from './outbound.js';
 
 // A Nexus manifest is a directory (or a map of path -> content) that together with the Nexus framework is a
 // complete application:
@@ -18,7 +19,7 @@ export const MANIFEST_FILE = 'nexus.manifest.json';
 const ROLES: Role[] = ['web_user', 'integration', 'service'];
 
 export interface ManifestMeta { name: string; contract: number; framework?: string }
-export interface SavedStep { method: string; model?: string; endpoint?: string; input?: unknown; query?: string; body?: Record<string, unknown>; as?: { role?: string; scope?: string; user?: string }; save?: string; expect?: { ok?: boolean; code?: string; field?: string; rows?: number; body?: unknown; events?: Array<{ room: string; type: string }> } }
+export interface SavedStep { method: string; model?: string; endpoint?: string; input?: unknown; query?: string; body?: Record<string, unknown>; as?: { role?: string; scope?: string; user?: string }; save?: string; fetch_mocks?: FetchMock[]; secrets?: Record<string, string>; expect?: { ok?: boolean; code?: string; field?: string; rows?: number; body?: unknown; events?: Array<{ room: string; type: string }> } }
 export interface SavedTest { name: string; description?: string; as?: { role?: string; scope?: string; user?: string }; steps: SavedStep[] }
 export interface Manifest { meta: ManifestMeta; models: LoadedSpec[]; tests: SavedTest[]; extensions: Record<string, string>; problems: Problem[] }
 

@@ -75,7 +75,15 @@ const ctx = Object.freeze({
   tx,
   fail: (failCode, detail, options) => { throw new Fail(failCode, detail, options); },
   log: addLog,
-  emit: async (room, type, data) => { await rpc({ kind: 'emit', room, type, data }); }
+  emit: async (room, type, data) => { await rpc({ kind: 'emit', room, type, data }); },
+  // Outbound HTTP and secrets are performed by the host, within the hosts and secrets the endpoint declared.
+  secret: (name) => rpc({ kind: 'secret', name }),
+  fetch: async (url, init = {}) => {
+    const body = init.body === undefined ? undefined : typeof init.body === 'string' ? init.body : JSON.stringify(init.body);
+    const headers = { ...(init.body !== undefined && typeof init.body !== 'string' ? { 'content-type': 'application/json' } : {}), ...(init.headers ?? {}) };
+    const r = await rpc({ kind: 'fetch', url: String(url), method: init.method, headers, body });
+    return Object.freeze({ status: r.status, ok: r.ok, headers: r.headers, text: () => r.body, json: () => JSON.parse(r.body) });
+  }
 });
 
 let mod;

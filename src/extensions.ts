@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { build, type Plugin } from 'esbuild';
 import { Ajv, type ErrorObject } from 'ajv';
 import { didYouMean, problem, type FieldError, type Problem, type ProblemCode } from './problem.js';
+import { createOutbound, type FetchMock, type OutboundCall, type OutboundOptions } from './outbound.js';
 import { OPERATIONS, type Access, type DbCall, type DbProvider, type DbReply, type DbSession, type DbWrite, type EmittedEvent } from './ext-db.js';
 import type { ModelSpec } from './models/spec.js';
 import { typecheckExtension } from './typecheck.js';
@@ -27,6 +28,8 @@ export interface Declaration {
   timeoutMs?: number;
   access?: Access;
   emits?: string[];
+  fetch?: string[];
+  secrets?: string[];
 }
 export interface LogEntry { message: string; data?: unknown }
 export interface Caller { sub: string; role: string; scope?: string; tenantId?: string }
@@ -94,7 +97,7 @@ async function callRunner(runnerUrl: string, path: '/inspect' | '/invoke', body:
 
 // /invoke is an NDJSON stream: the runner relays every ctx.db / ctx.tx call of the code as a line, the handler answers it
 // (the runner never touches the database) and posts the answer back, until the final result line arrives.
-type DbHandler = (call: DbCall) => Promise<DbReply>;
+type DbHandler = (call: DbCall | OutboundCall) => Promise<DbReply>;
 async function invokeRunner(runnerUrl: string, body: unknown, timeoutMs: number, onDb?: DbHandler): Promise<RunnerReply> {
   const unreachable = (e: unknown): RunnerReply => ({ ok: false, error: { kind: 'runner_unavailable', message: `The extension runner is unreachable: ${(e as Error).message}` } });
   try {
@@ -118,7 +121,7 @@ async function invokeRunner(runnerUrl: string, body: unknown, timeoutMs: number,
         else if (message.t === 'result') { const { t: _t, ...reply } = message; final = reply; }
         else if (message.t === 'db') {
           chain = chain.then(async () => {
-            const answer = onDb ? await onDb(message.call as DbCall).catch((e: Error): DbReply => ({ ok: false, error: { code: 'x_db_error', detail: e.message, hint: 'Retry; if it persists report it' } })) : unavailable;
+            const answer = onDb ? await onDb(message.call as DbCall | OutboundCall).catch((e: Error): DbReply => ({ ok: false, error: { code: 'x_db_error', detail: e.message, hint: 'Retry; if it persists report it' } })) : unavailable;
             await fetch(`${runnerUrl}/reply/${invocation}`, { method: 'POST', body: JSON.stringify({ id: message.id, ...answer }), signal: AbortSignal.timeout(10000) }).catch(() => undefined);
           });
         }
@@ -236,7 +239,9 @@ export const extensionPath = (d: Declaration): string => `/api/v1/x${d.route}`;
 
 const coercingAjv = new Ajv({ allErrors: true, strict: false, coerceTypes: true });
 
-export interface InvokeOptions { runnerUrl: string; file: string; bundle: Bundle; declaration: Declaration; input: unknown; caller: Caller; db?: DbProvider; dryRun?: boolean; requestId?: string }
+export interface InvokeOptions { runnerUrl: string; file: string; bundle: Bundle; declaration: Declaration; input: unknown; caller: Caller; db?: DbProvider; dryRun?: boolean; requestId?: string; outbound?: OutboundContext }
+// How ctx.fetch and ctx.secret behave: live (approved hosts, real secrets) or mock (try and saved tests).
+export type OutboundContext = Pick<OutboundOptions, 'mode' | 'approved' | 'mocks' | 'testSecrets' | 'readSecret' | 'transport'>
 export interface InvokeResult { ok: boolean; problems: Problem[]; result?: unknown; logs: LogEntry[]; duration_ms: number; db?: { operations: number; writes: DbWrite[]; events: EmittedEvent[]; rolled_back: boolean } }
 
 // What the endpoint declared it may touch, or a hint on how to declare it.
@@ -299,7 +304,10 @@ export async function invokeEndpoint(o: InvokeOptions): Promise<InvokeResult> {
     }
   }
   const noAccess: DbReply = { ok: false, error: { code: 'permission_denied', status: 403, detail: 'This endpoint did not declare database access', hint: "Add access to defineEndpoint, e.g. access: { ticket: ['read'] } (operations: read, create, update, delete), then check again" } };
-  const onDb: DbHandler | undefined = o.db ? (call) => (session ? session.call(call) : Promise.resolve(noAccess)) : undefined;
+  const noDb: DbReply = { ok: false, error: { code: 'x_not_available', detail: 'Database access is not configured for this call', hint: 'Run it through a Nexus that has a database for extensions' } };
+  const outbound = createOutbound({ declared: declaration.fetch ?? [], secrets: declaration.secrets ?? [], ...(caller.tenantId ? { tenantId: caller.tenantId } : {}), ...(o.outbound ?? { mode: 'mock' as const, approved: [] }) });
+  const dbHandler: DbHandler | undefined = o.db ? (call) => (session ? session.call(call as DbCall) : Promise.resolve(noAccess)) : undefined;
+  const onDb: DbHandler = (call) => (call.kind === 'fetch' || call.kind === 'secret' ? outbound(call) : dbHandler ? dbHandler(call) : Promise.resolve(noDb));
   let outcome: InvokeResult;
   try {
     outcome = await finishInvoke(await invokeRunner(o.runnerUrl, { code: o.bundle.code, input, caller, ...(declaration.timeoutMs ? { timeoutMs: declaration.timeoutMs } : {}) }, timeoutMs, onDb), o, input, as);
@@ -344,6 +352,8 @@ export interface TryExtensionOptions {
   as?: { role?: string; scope?: string };
   db?: DbProvider;
   specs?: ModelSpec[];
+  fetchMocks?: FetchMock[];
+  secrets?: Record<string, string>;
 }
 
 // `nexus try` for extensions: runs UNSAVED source once and reports everything an agent needs to fix it.
@@ -364,6 +374,6 @@ export async function tryExtension(options: TryExtensionOptions): Promise<TryExt
   const as = { role, ...(scope ? { scope } : {}) };
   if (!ROLES.includes(role)) return early([problem('validation_failed', `Unknown role "${role}"`, `Use one of: ${ROLES.join(', ')}`, { ...(didYouMean(role, ROLES) ? { suggestion: didYouMean(role, ROLES) as string } : {}) })], { declaration, as });
 
-  const run = await invokeEndpoint({ runnerUrl, file, bundle: prepared.bundle, declaration, input, caller: { sub: 'try-user', ...as }, ...(options.db ? { db: options.db, dryRun: true } : {}) });
+  const run = await invokeEndpoint({ runnerUrl, file, bundle: prepared.bundle, declaration, input, caller: { sub: 'try-user', ...as }, outbound: { mode: 'mock', approved: [], ...(options.fetchMocks ? { mocks: options.fetchMocks } : {}), ...(options.secrets ? { testSecrets: options.secrets } : {}) }, ...(options.db ? { db: options.db, dryRun: true } : {}) });
   return { ...run, declaration, as };
 }

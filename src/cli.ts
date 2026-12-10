@@ -146,16 +146,19 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === 'try') {
     const file = option(args, 'file');
-    if (!file) { console.error('Usage: nexus try --file extensions/<name>.ts [--input <json> | --input-file <path>] [--as <role>[:<scope>]] --url <service> --token <admin token>'); return 2; }
+    if (!file) { console.error('Usage: nexus try --file extensions/<name>.ts [--input <json> | --input-file <path>] [--as <role>[:<scope>]] [--mocks-file <path>] --url <service> --token <admin token>'); return 2; }
     const url = await resolveUrl(option(args, 'url'));
     const token = await resolveToken(option(args, 'token'), url);
     const inputFile = option(args, 'input-file');
     const rawInput = inputFile ? await readFile(inputFile, 'utf8') : option(args, 'input') ?? '{}';
     let input: unknown;
     try { input = JSON.parse(rawInput); } catch { console.error('--input must be valid JSON (in PowerShell prefer --input-file <path>)'); return 2; }
+    const mocksFile = option(args, 'mocks-file');
+    let mocks: { fetch_mocks?: unknown[]; secrets?: Record<string, string> } = {};
+    if (mocksFile) { try { mocks = JSON.parse(await readFile(mocksFile, 'utf8')); } catch { console.error('--mocks-file must be a JSON file like {\"fetch_mocks\":[{\"host\":\"api.example.com\",\"status\":200,\"body\":{}}],\"secrets\":{}}'); return 2; } }
     const [role, scope] = (option(args, 'as') ?? '').split(':');
     const { tryExtensionRemote } = await import('./remote.js');
-    const r = await tryExtensionRemote(file, url, token, input, { ...(role ? { role } : {}), ...(scope ? { scope } : {}) });
+    const r = await tryExtensionRemote(file, url, token, input, { ...(role ? { role } : {}), ...(scope ? { scope } : {}) }, mocks);
     const logs = r.logs.map((l) => `  log: ${l.message}${l.data !== undefined ? ` ${JSON.stringify(l.data)}` : ''}`).join('\n');
     print(r, r.ok ? `ok as ${r.as.role}${r.as.scope ? `:${r.as.scope}` : ''} (${r.duration_ms} ms)\nresult: ${JSON.stringify(r.result)}${logs ? `\n${logs}` : ''}` : `${r.problems.map(renderProblem).join('\n')}${logs ? `\n${logs}` : ''}`);
     return r.ok ? 0 : 1;
@@ -186,7 +189,7 @@ export async function main(argv: string[]): Promise<number> {
     print(r, r.message);
     return r.ok ? 0 : 1;
   }
-  console.error('Usage: nexus up | down [--wipe] | status | token | init <folder>\n       nexus <plan|generate|check> [--project <dir>] [--json]\n       nexus push|pull <manifest-dir> --url <service> --token <admin token> [--mode plan|check|apply] [--accept model,model.field] [--force]\n       nexus try --file extensions/<name>.ts [--input <json> | --input-file <path>] [--as <role>[:<scope>]] --url <service> --token <admin token>');
+  console.error('Usage: nexus up | down [--wipe] | status | token | init <folder>\n       nexus <plan|generate|check> [--project <dir>] [--json]\n       nexus push|pull <manifest-dir> --url <service> --token <admin token> [--mode plan|check|apply] [--accept model,model.field] [--force]\n       nexus try --file extensions/<name>.ts [--input <json> | --input-file <path>] [--as <role>[:<scope>]] [--mocks-file <path>] --url <service> --token <admin token>');
   return 2;
 }
 

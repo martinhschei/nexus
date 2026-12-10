@@ -52,6 +52,7 @@ export const CATALOG = {
   extension_invalid: { title: 'An extension file is invalid', status: 422, fix: 'Fix what the detail and location name; an extension default-exports defineEndpoint({ route, method, role, summary, handler }) from "@nexus/sdk" and imports nothing else' },
   extension_type_error: { title: 'An extension has a type error', status: 422, fix: 'Fix the TypeScript error at the line shown; ctx.db.<model> rows have exactly the fields of your models, so a wrong model or field name is reported here before the code runs' },
   extension_failed: { title: 'The extension code failed', status: 500, fix: 'Read context.stack and context.logs, fix the handler at the file and line shown, and try again' },
+  fetch_host_unapproved: { title: 'An extension wants to call a host nobody approved', status: 422, fix: 'Ask a human whether the extension may call that host; if yes, repeat the request with accept: ["fetch:<host>"]' },
   extension_timeout: { title: 'The extension took too long', status: 504, fix: 'Remove unbounded loops or slow work, or raise timeoutMs (maximum 10000) in the declaration' },
   extension_output_invalid: { title: 'The extension returned data that does not match its output schema', status: 500, fix: 'Return what the declared output schema describes, or correct the schema' },
   conflict: { title: 'The value must be unique', status: 409, fix: 'Use a different value, or update the existing row instead' },

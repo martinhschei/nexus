@@ -28,17 +28,30 @@ export interface AdminResult {
   removed?: { extensions: string[]; tests: string[] };
 }
 
+// Hosts an extension may call need a human decision: declared hosts stay unapproved (and apply is refused) until the
+// submission carries accept: ["fetch:<host>"]. Removing a host from the code withdraws its approval.
+function approveHosts(e: StoredExtension, accept: string[], problems: Problem[]): string[] {
+  const declared = e.declaration.fetch ?? [];
+  const approved = declared.filter((h) => (e.approved ?? []).includes(h) || accept.includes(`fetch:${h}`));
+  const missing = declared.filter((h) => !approved.includes(h));
+  if (missing.length) {
+    const accepts = missing.map((h) => `"fetch:${h}"`).join(', ');
+    problems.push(problem('fetch_host_unapproved', `${e.file} wants to call ${missing.join(', ')}`, `Ask a human whether this extension may send requests to ${missing.join(', ')}. If yes, repeat the request with accept: [${accepts}] (CLI: --accept ${missing.map((h) => `fetch:${h}`).join(',')})`, { location: { file: e.file, pointer: '/fetch' }, context: { hosts: missing } }));
+  }
+  return approved;
+}
+
 const LOCK: [number, number] = [2147483000, 4];
 
-export interface StoredExtension { name: string; file: string; source: string; bundle: string; declaration: Declaration }
+export interface StoredExtension { name: string; file: string; source: string; bundle: string; declaration: Declaration; approved?: string[] }
 
 export async function loadApplied(live: pg.Client): Promise<ModelSpec[]> {
   return (await live.query('SELECT spec FROM core.models ORDER BY name')).rows.map((r) => r.spec as ModelSpec);
 }
 
 export async function loadExtensions(live: pg.Client): Promise<StoredExtension[]> {
-  return (await live.query('SELECT name, source, bundle, declaration FROM core.extensions ORDER BY name')).rows.map((r) => ({
-    name: r.name as string, file: `extensions/${r.name as string}.ts`, source: r.source as string, bundle: r.bundle as string, declaration: r.declaration as Declaration
+  return (await live.query('SELECT name, source, bundle, declaration, approved_fetch FROM core.extensions ORDER BY name')).rows.map((r) => ({
+    name: r.name as string, file: `extensions/${r.name as string}.ts`, source: r.source as string, bundle: r.bundle as string, declaration: r.declaration as Declaration, approved: r.approved_fetch as string[]
   }));
 }
 
@@ -78,13 +91,13 @@ async function mergeExtensions(stored: StoredExtension[], submitted: unknown, ru
   return { allExt, incomingExt, removedExt };
 }
 
-const extensionEndpoints = (list: StoredExtension[]): Endpoint[] => list.map((e) => ({ method: e.declaration.method, path: extensionPath(e.declaration), roles: declaredRoles(e.declaration), description: e.declaration.summary, ...(e.declaration.access && Object.keys(e.declaration.access).length ? { access: e.declaration.access } : {}) }) as Endpoint);
+const extensionEndpoints = (list: StoredExtension[]): Endpoint[] => list.map((e) => ({ method: e.declaration.method, path: extensionPath(e.declaration), roles: declaredRoles(e.declaration), description: e.declaration.summary, ...(e.declaration.access && Object.keys(e.declaration.access).length ? { access: e.declaration.access } : {}), ...(e.declaration.fetch?.length ? { fetch: e.declaration.fetch, fetch_approved: e.declaration.fetch.every((h) => (e.approved ?? []).includes(h)) } : {}), ...(e.declaration.secrets?.length ? { secrets: e.declaration.secrets } : {}) }) as Endpoint);
 
 function endpointRunner(runnerUrl: string | undefined, all: StoredExtension[], db?: DbProvider): EndpointRunner {
   return async (step, caller) => {
     const ext = all.find((e) => e.declaration.route === step.endpoint && e.declaration.method === step.method);
     if (!ext || !runnerUrl) return { found: false, ok: false };
-    const run = await invokeEndpoint({ runnerUrl, file: ext.file, bundle: { code: ext.bundle }, declaration: ext.declaration, input: step.input ?? {}, caller: { sub: 'saved-test', ...caller }, ...(db ? { db } : {}) });
+    const run = await invokeEndpoint({ runnerUrl, file: ext.file, bundle: { code: ext.bundle }, declaration: ext.declaration, input: step.input ?? {}, caller: { sub: 'saved-test', ...caller }, outbound: { mode: 'mock', approved: [], ...(step.fetch_mocks ? { mocks: step.fetch_mocks } : {}), ...(step.secrets ? { testSecrets: step.secrets } : {}) }, ...(db ? { db } : {}) });
     return { found: true, ok: run.ok, result: run.result, ...(run.problems[0] ? { problem: run.problems[0] } : {}) };
   };
 }
@@ -164,10 +177,13 @@ export async function planModels(live: pg.Client, submitted: unknown, accept: st
 async function prepare(live: pg.Client, submitted: unknown, accept: string[], runnerUrl?: string) {
   const applied = await loadApplied(live);
   const prune = (submitted as { prune?: unknown } | undefined)?.prune === true;
-  const plan = planFromSubmission(applied, submitted, accept);
+  const plan = planFromSubmission(applied, submitted, accept.filter((a) => !a.startsWith('fetch:')));
+  const stored = await loadExtensions(live);
   const merged = mergeTests(await loadTests(live), submitted, plan.problems, prune);
-  const ext = await mergeExtensions(await loadExtensions(live), submitted, runnerUrl, plan.problems, prune);
+  const ext = await mergeExtensions(stored, submitted, runnerUrl, plan.problems, prune);
+  for (const e of ext.incomingExt) e.approved = stored.find((s) => s.name === e.name)?.approved ?? [];
   for (const e of ext.allExt) {
+    e.approved = approveHosts(e, accept, plan.problems);
     plan.problems.push(...validateAccess(e.declaration, plan.specs, e.file));
     if (runnerUrl) plan.problems.push(...await typecheckExtension(e.source, e.file, plan.specs));
   }
@@ -222,9 +238,9 @@ export async function applyModels(live: pg.Client, submitted: unknown, actor: st
         }
         for (const e of incomingExt) {
           await live.query(
-            `INSERT INTO core.extensions (name, route, method, source, bundle, declaration) VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (name) DO UPDATE SET route = EXCLUDED.route, method = EXCLUDED.method, source = EXCLUDED.source, bundle = EXCLUDED.bundle, declaration = EXCLUDED.declaration, updated_at = now()`,
-            [e.name, e.declaration.route, e.declaration.method, e.source, e.bundle, JSON.stringify(e.declaration)]);
+            `INSERT INTO core.extensions (name, route, method, source, bundle, declaration, approved_fetch) VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (name) DO UPDATE SET route = EXCLUDED.route, method = EXCLUDED.method, source = EXCLUDED.source, bundle = EXCLUDED.bundle, declaration = EXCLUDED.declaration, approved_fetch = EXCLUDED.approved_fetch, updated_at = now()`,
+            [e.name, e.declaration.route, e.declaration.method, e.source, e.bundle, JSON.stringify(e.declaration), e.approved ?? []]);
         }
         await live.query('COMMIT');
       } catch (error) {

@@ -26,6 +26,18 @@
       "description": "Named events the handler may publish with ctx.emit (deny by default). Names look like order.shipped. Shown in the plan.",
       "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$", "maxLength": 40 },
       "uniqueItems": true
+    },
+    "fetch": {
+      "type": "array",
+      "description": "External hosts ctx.fetch may call (deny by default). Exact host names or *.example.com. An admin approves them when applying.",
+      "items": { "type": "string", "pattern": "^(\\*\\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$" },
+      "uniqueItems": true
+    },
+    "secrets": {
+      "type": "array",
+      "description": "Names of the tenant secrets ctx.secret may read (deny by default).",
+      "items": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,39}$" },
+      "uniqueItems": true
     }
   },
   "definitions": {

@@ -53,7 +53,14 @@ export interface Capabilities {
   /** Pushes a named event (declared in `emits`) to everyone in a room, e.g. ctx.emit('project:7', 'task.completed', { title }).
    *  The caller must be able to read the room's row. Part of the call's transaction: no event if the call fails. Data goes to every room member, so send only what they may all see. */
   emit(room: string, type: string, data?: Record<string, Json>): Promise<void>;
+  /** Calls an external https API from Nexus (the sandbox itself has no network). The host must be listed in `fetch` and approved by a human on apply. A non-JSON `body` is sent as JSON. Max 5 calls per request, 1 MiB response, 5 s each; redirects are not followed. In `try` and saved tests calls are answered from `fetch_mocks`, never the real host. */
+  fetch(url: string, init?: FetchInit): Promise<FetchResult>;
+  /** The tenant's secret (set by an admin; names declared in `secrets`). Use it for headers such as authorization; never return or log it. In `try` and tests it is a placeholder. */
+  secret(name: string): Promise<string>;
 }
+
+export interface FetchInit { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; headers?: Record<string, string>; body?: string | Json }
+export interface FetchResult { status: number; ok: boolean; headers: Record<string, string>; text(): string; json(): any }
 
 export interface EndpointDeclaration<I = Json, O = Json> {
   kind: 'endpoint';
@@ -74,6 +81,10 @@ export interface EndpointDeclaration<I = Json, O = Json> {
   access?: Access;
   /** Named events the handler may publish with `ctx.emit`. Deny by default. Shown in the plan. */
   emits?: string[];
+  /** External hosts `ctx.fetch` may call, e.g. ['api.stripe.com'] (exact names, or '*.example.com'). Deny by default; an admin must approve them on apply. */
+  fetch?: string[];
+  /** Secret names `ctx.secret` may read, e.g. ['STRIPE_KEY'] (upper case). The tenant's admin sets the values. */
+  secrets?: string[];
   handler(ctx: Capabilities, input: I): Promise<O> | O;
 }
 
