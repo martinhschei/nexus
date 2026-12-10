@@ -152,16 +152,28 @@ export function createStreamHub(options: StreamOptions) {
     return found;
   }
 
+  // The frame is the same for every subscriber that gets the same row, so it is serialised once per row.
+  const frames = new WeakMap<object, string>();
+
   async function deliver(sub: Sub, row: OutboxRow, cache: Map<string, Promise<unknown>>): Promise<void> {
     if (sub.closed || row.id <= sub.lastId) return;
     sub.lastId = row.id;
     if (row.op === 'event') {
-      write(sub, `id: ${row.id}\nevent: ${row.type}\ndata: ${JSON.stringify({ type: row.type, room: row.room, model: row.model, ...(row.row_id !== null ? { id: row.row_id } : {}), source: row.source, data: row.data, at: row.at, ...(row.request_id ? { request_id: row.request_id } : {}) })}\n\n`);
+      let frame = frames.get(row);
+      if (frame === undefined) { frame = `id: ${row.id}\nevent: ${row.type}\ndata: ${JSON.stringify({ type: row.type, room: row.room, model: row.model, ...(row.row_id !== null ? { id: row.row_id } : {}), source: row.source, data: row.data, at: row.at, ...(row.request_id ? { request_id: row.request_id } : {}) })}\n\n`; frames.set(row, frame); }
+      write(sub, frame);
       return;
     }
-    let data: Record<string, unknown> = { model: row.model, id: row.row_id, op: row.op, room: row.room, at: row.at, ...(row.request_id ? { request_id: row.request_id } : {}) };
-    try { const full = await payload(sub, row, cache); if (full) data = { ...data, row: full }; } catch { /* id-only notification */ }
-    write(sub, `id: ${row.id}\nevent: ${row.model}.${EVENT_NAMES[row.op]}\ndata: ${JSON.stringify(data)}\n\n`);
+    let full: Record<string, unknown> | undefined;
+    try { full = await payload(sub, row, cache); } catch { /* id-only notification */ }
+    const shared = full ?? row;
+    let frame = frames.get(shared);
+    if (frame === undefined) {
+      const data: Record<string, unknown> = { model: row.model, id: row.row_id, op: row.op, room: row.room, at: row.at, ...(row.request_id ? { request_id: row.request_id } : {}), ...(full ? { row: full } : {}) };
+      frame = `id: ${row.id}\nevent: ${row.model}.${EVENT_NAMES[row.op]}\ndata: ${JSON.stringify(data)}\n\n`;
+      frames.set(shared, frame);
+    }
+    write(sub, frame);
   }
 
   function enqueue(sub: Sub, row: OutboxRow, cache: Map<string, Promise<unknown>>): void {
@@ -180,7 +192,13 @@ export function createStreamHub(options: StreamOptions) {
           if (!rows.length) break;
           for (const row of rows) {
             const cache = new Map<string, Promise<unknown>>();
-            for (const sub of subs) if (matches(sub, row)) enqueue(sub, row, cache);
+            let warmed = false;
+            for (const sub of subs) {
+              if (!matches(sub, row)) continue;
+              // Start the row fetch now: subscribers deliver in order, so without this each row waits for the previous one's fetch.
+              if (!warmed) { warmed = true; void payload(sub, row, cache).catch(() => undefined); }
+              enqueue(sub, row, cache);
+            }
             cursor = row.id;
           }
         }
