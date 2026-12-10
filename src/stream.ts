@@ -154,13 +154,26 @@ export function createStreamHub(options: StreamOptions) {
 
   // The frame is the same for every subscriber that gets the same row, so it is serialised once per row.
   const frames = new WeakMap<object, string>();
+  const withheldFrames = new WeakMap<object, string>();
+
+  async function dataWithheld(sub: Sub, row: OutboxRow, cache: Map<string, Promise<unknown>>): Promise<boolean> {
+    if (row.row_id === null || row.source === 'api' || row.data === null || typeof row.data !== 'object' || !Object.keys(row.data as object).length) return false;
+    const spec = (await specs()).find((s) => s.name === row.model);
+    if (!spec?.access?.read) return false;
+    const key = `${row.model}:${row.row_id}:u:${sub.user.id}`;
+    if (!cache.has(key)) cache.set(key, fetchRow(sub.user, row.model, row.row_id).catch(() => null));
+    return (await cache.get(key)) === null;
+  }
 
   async function deliver(sub: Sub, row: OutboxRow, cache: Map<string, Promise<unknown>>): Promise<void> {
     if (sub.closed || row.id <= sub.lastId) return;
     sub.lastId = row.id;
     if (row.op === 'event') {
-      let frame = frames.get(row);
-      if (frame === undefined) { frame = `id: ${row.id}\nevent: ${row.type}\ndata: ${JSON.stringify({ type: row.type, room: row.room, model: row.model, ...(row.row_id !== null ? { id: row.row_id } : {}), source: row.source, data: row.data, at: row.at, ...(row.request_id ? { request_id: row.request_id } : {}) })}\n\n`; frames.set(row, frame); }
+      // Event data is chosen by the model author for the whole room; if the row sits behind read rules, only those who can read it get the data.
+      const withheld = await dataWithheld(sub, row, cache);
+      const store = withheld ? withheldFrames : frames;
+      let frame = store.get(row);
+      if (frame === undefined) { frame = `id: ${row.id}\nevent: ${row.type}\ndata: ${JSON.stringify({ type: row.type, room: row.room, model: row.model, ...(row.row_id !== null ? { id: row.row_id } : {}), source: row.source, data: withheld ? null : row.data, ...(withheld ? { data_withheld: true } : {}), at: row.at, ...(row.request_id ? { request_id: row.request_id } : {}) })}\n\n`; store.set(row, frame); }
       write(sub, frame);
       return;
     }

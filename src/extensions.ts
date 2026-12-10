@@ -6,6 +6,7 @@ import { Ajv, type ErrorObject } from 'ajv';
 import { didYouMean, problem, type FieldError, type Problem, type ProblemCode } from './problem.js';
 import { OPERATIONS, type Access, type DbCall, type DbProvider, type DbReply, type DbSession, type DbWrite, type EmittedEvent } from './ext-db.js';
 import type { ModelSpec } from './models/spec.js';
+import { typecheckExtension } from './typecheck.js';
 
 // Extension code, from source to a checked run: bundle (esbuild, SDK baked in) -> inspect in the runner (the modeler
 // never executes user code) -> validate the declaration and the input -> invoke in the runner -> validate the output.
@@ -342,6 +343,7 @@ export interface TryExtensionOptions {
   input?: unknown;
   as?: { role?: string; scope?: string };
   db?: DbProvider;
+  specs?: ModelSpec[];
 }
 
 // `nexus try` for extensions: runs UNSAVED source once and reports everything an agent needs to fix it.
@@ -352,6 +354,10 @@ export async function tryExtension(options: TryExtensionOptions): Promise<TryExt
 
   const { prepared, declaration, problems } = await prepareExtension(runnerUrl, source, file);
   if (!prepared || !declaration) return early(problems, declaration ? { declaration } : {});
+  if (options.specs) {
+    const typeProblems = await typecheckExtension(source, file, options.specs);
+    if (typeProblems.length) return early(typeProblems, { declaration });
+  }
   const roles = declaredRoles(declaration);
   const role = options.as?.role ?? roles[0] ?? 'web_user';
   const scope = role === 'service' ? options.as?.scope : options.as?.scope ?? 'sandbox';

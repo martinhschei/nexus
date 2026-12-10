@@ -67,7 +67,7 @@ export function createAdminServer(options: AdminServerOptions): http.Server {
           try {
             return await tryExtension({
               runnerUrl: options.runnerUrl ?? 'http://runner:8082', file: typeof body.file === 'string' ? body.file : 'extensions/endpoint.ts',
-              source: body.source as string, input: body.input, ...(body.as ? { as: body.as } : {}), db: scratchProvider(scratch.client, specs)
+              source: body.source as string, input: body.input, ...(body.as ? { as: body.as } : {}), db: scratchProvider(scratch.client, specs), specs
             });
           } finally { await scratch.client.query('ROLLBACK'); }
         });

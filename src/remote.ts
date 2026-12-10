@@ -51,7 +51,7 @@ export async function pushManifest(dir: string, url: string, token: string, mode
     const drifted = lock ? lock !== before.hash : serviceOnly.length > 0;
     if (drifted) {
       const files = lock ? differing(local, before.files) : serviceOnly;
-      return fail([problem('manifest_drift', lock ? 'The service changed since this folder was last synced' : 'The service holds files that are not in this folder', 'Run `nexus pull <dir>` to bring the service state into your folder, review it in git, then push again (or push with --force to overwrite the service)', { context: { files } })]);
+      return fail([problem('manifest_drift', lock ? 'The service changed since this folder was last synced' : 'The service holds files that are not in this folder', 'Run `nexus pull <dir>` to bring the service state into your folder, review it in git, then push again (or push with --force, which also deletes everything on the service that is not in your folder; on a shared service use POST /api/v1/admin/apply instead, which never prunes)', { context: { files } })]);
     }
   }
 

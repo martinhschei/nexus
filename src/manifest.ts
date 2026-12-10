@@ -106,10 +106,19 @@ function filters(query: string | undefined, file: string, i: number): { where: s
   const where: string[] = [];
   const params: unknown[] = [];
   for (const p of parts) {
-    const m = /^([a-z_][a-z0-9_]*)=eq\.(.*)$/.exec(p);
-    if (!m) return { where: '', params, problem: bad(file, `step ${i}: unsupported filter "${p}"`, 'Saved tests support only column=eq.<value> filters', `/steps/${i}/query`) };
-    params.push(decodeURIComponent(m[2] as string));
-    where.push(`${qi(m[1] as string)} = $${params.length}`);
+    const m = /^([a-z_][a-z0-9_]*)=(eq|neq|is|not\.is|in)\.(.*)$/.exec(p);
+    const op = m?.[2];
+    const arg = m?.[3] as string;
+    if (!m || (op === 'is' || op === 'not.is') && arg !== 'null') return { where: '', params, problem: bad(file, `step ${i}: unsupported filter "${p}"`, 'Saved tests support column=eq.<value>, neq.<value>, is.null, not.is.null and in.(a,b)', `/steps/${i}/query`) };
+    const col = qi(m[1] as string);
+    if (op === 'is' || op === 'not.is') { where.push(`${col} IS ${op === 'is' ? '' : 'NOT '}NULL`); continue; }
+    if (op === 'in') {
+      const items = arg.replace(/^\(|\)$/g, '').split(',').map((v) => decodeURIComponent(v));
+      where.push(`${col}::text = ANY($${params.push(items)})`);
+      continue;
+    }
+    params.push(decodeURIComponent(arg));
+    where.push(`${col}${op === 'neq' ? ' <> ' : ' = '}$${params.length}`);
   }
   return { where: where.length ? ` WHERE ${where.join(' AND ')}` : '', params };
 }

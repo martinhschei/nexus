@@ -24,6 +24,7 @@ const specs: ModelSpec[] = ([
   { name: 'task', description: 'A task', fields: { project: { ref: 'project', required: true, description: 'Parent' }, title: { type: 'text', description: 'Title' } }, stream: { rooms: [{ ref: 'project' }] } },
   { name: 'note', description: 'A private note', fields: { project: { ref: 'project', required: true, description: 'Parent' }, body: { type: 'text', description: 'Body' } }, access: { read: 'nexus_user_id = $caller' }, stream: { rooms: [{ ref: 'project' }] } },
   { name: 'alert', description: 'A tenant-wide notice', fields: { text: { type: 'text', description: 'Text' } }, stream: { rooms: [{ tenant: true }] } },
+  { name: 'secret', description: 'A private memo that announces itself', fields: { project: { ref: 'project', required: true, description: 'Parent' }, body: { type: 'text', description: 'Body' } }, access: { read: 'nexus_user_id = $caller' }, stream: { rooms: [{ ref: 'project' }], events: ['delete'], emit: [{ name: 'secret.added', on: 'create', room: { ref: 'project' }, data: ['body'] }] } },
   { name: 'shipment', description: 'A shipment', fields: { status: { type: 'enum', values: ['packing', 'shipped'], default: 'packing', description: 'Status' } }, stream: { rooms: [{ self: true }], events: ['create'], emit: [{ name: 'shipment.shipped', on: 'update', when: "old.status <> 'shipped' AND new.status = 'shipped'", room: { self: true }, data: ['status'] }] } }
 ] as unknown as ModelSpec[]).map(normalize);
 
@@ -196,6 +197,20 @@ describe('live stream', () => {
     assert.equal(theirs.data.id, note);
     assert.equal(theirs.data.row, undefined);
     assert.ok(!JSON.stringify(bob.frames).includes('secret text'));
+    alice.close(); bob.close();
+  });
+
+  it('named event data is withheld from room members who cannot read the row', async () => {
+    const project = await insert('alice', 'acme', 'project', { title: 'Shared again' });
+    const alice = await listen(`/api/v1/stream?room=project:${project}`, await auth('alice'));
+    const bob = await listen(`/api/v1/stream?room=project:${project}`, await auth('bob'));
+    await insert('alice', 'acme', 'secret', { project, body: 'for alice only' });
+    const mine = await alice.waitFor((f) => f.event === 'secret.added');
+    const theirs = await bob.waitFor((f) => f.event === 'secret.added');
+    assert.equal(mine.data.data.body, 'for alice only');
+    assert.equal(theirs.data.data, null);
+    assert.equal(theirs.data.data_withheld, true);
+    assert.ok(!JSON.stringify(bob.frames).includes('for alice only'));
     alice.close(); bob.close();
   });
 

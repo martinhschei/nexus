@@ -8,6 +8,7 @@ import type { LoadedSpec, ModelSpec } from './models/spec.js';
 import { verifyPlan } from './models/verify.js';
 import { manifestFiles, manifestHash, parseSavedTest, runSavedTests, type EndpointRunner, type SavedTest } from './manifest.js';
 import { declaredRoles, extensionPath, invokeEndpoint, prepareExtension, validateAccess, type Declaration } from './extensions.js';
+import { typecheckExtension } from './typecheck.js';
 import { scratchProvider, type DbProvider } from './ext-db.js';
 
 // Model authoring as a service: the same plan/check engine as the CLI, but the "current state" is the database
@@ -166,7 +167,10 @@ async function prepare(live: pg.Client, submitted: unknown, accept: string[], ru
   const plan = planFromSubmission(applied, submitted, accept);
   const merged = mergeTests(await loadTests(live), submitted, plan.problems, prune);
   const ext = await mergeExtensions(await loadExtensions(live), submitted, runnerUrl, plan.problems, prune);
-  for (const e of ext.allExt) plan.problems.push(...validateAccess(e.declaration, plan.specs, e.file));
+  for (const e of ext.allExt) {
+    plan.problems.push(...validateAccess(e.declaration, plan.specs, e.file));
+    if (runnerUrl) plan.problems.push(...await typecheckExtension(e.source, e.file, plan.specs));
+  }
   return { applied, plan, ...merged, ...ext, removed: { extensions: ext.removedExt, tests: merged.removedTests } };
 }
 

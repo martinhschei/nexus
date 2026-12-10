@@ -10,27 +10,29 @@ export type Role = 'web_user' | 'integration' | 'service';
 export interface Caller { sub: string; role: Role; scope?: string; tenantId?: string }
 
 /** Every row has these columns; the rest are the model's own fields. */
-export interface Row { id: string; external_id: string | null; created_at: string; updated_at: string; [field: string]: unknown }
+export interface BaseRow { id: string; external_id: string | null; created_at: string; updated_at: string }
+/** Untyped row, used until your models are known. With models, `ctx.db.<model>` rows contain exactly the model's fields. */
+export interface Row extends BaseRow { [field: string]: unknown }
 
 /** A value means equals; an object combines operators. */
 export type Condition = Json | { eq?: Json; neq?: Json; gt?: Json; gte?: Json; lt?: Json; lte?: Json; in?: Json[]; like?: string; is_null?: boolean };
-export type Where = Record<string, Condition>;
-export interface ListOptions { where?: Where; order?: string; limit?: number; offset?: number }
+export type Where<R = Row> = { [K in keyof R]?: Condition };
+export interface ListOptions<R = Row> { where?: Where<R>; order?: string; limit?: number; offset?: number }
 
 /** Reads and writes one model as the caller: tenant isolation, grants and constraints apply exactly as on the data API.
  *  Only the models and operations declared in `access` are allowed; `get` returns null when the row is missing or invisible, `update` and `remove` fail with `not_found`. */
-export interface Table<R extends Row = Row> {
-  list(options?: ListOptions): Promise<R[]>;
+export interface Table<R extends BaseRow = Row> {
+  list(options?: ListOptions<R>): Promise<R[]>;
   get(id: string): Promise<R | null>;
-  count(where?: Where): Promise<number>;
+  count(where?: Where<R>): Promise<number>;
   create(values: Partial<R>): Promise<R>;
   update(id: string, patch: Partial<R>): Promise<R>;
   remove(id: string): Promise<void>;
 }
 
-/** Filled in by `nexus types` (generated from the manifest's models) so `ctx.db.task` is typed. Empty until then. */
+/** Filled in by Nexus from your models when it checks an extension (`try`, `check`, `apply`), so `ctx.db.task` is typed and a wrong model or field name is a type error. Empty when you have no models. */
 export interface Models {}
-export type Db = { [M in keyof Models]: Table<Models[M] & Row> } & { [model: string]: Table };
+export type Db = [keyof Models] extends [never] ? { [model: string]: Table } : { [M in keyof Models]: Table<Models[M] & BaseRow> };
 
 export type Operation = 'read' | 'create' | 'update' | 'delete';
 /** model -> operations: `read` allows list/get/count, `create`, `update`, and `delete` allows remove. */
