@@ -1,6 +1,6 @@
 import { isTenant } from './models/compile.js';
 import { USER_REF, normalize, type FieldSpec, type ModelSpec } from './models/spec.js';
-import { exampleInput, exampleValue, requiredFields, describeRooms } from './agent-surface.js';
+import { exampleInput, exampleValue, requiredFields, describeRooms, describeEmits } from './agent-surface.js';
 import type { Declaration } from './extensions.js';
 
 const tsType = (f: FieldSpec): string => {
@@ -83,7 +83,7 @@ export function buildFrontendBrief(specsRaw: ModelSpec[], baseUrl: string, devel
     }
     if (required.length) out.push(`Required on create: ${required.map((r) => `\`${r}\``).join(', ')}.`, '');
     if (refs.length) out.push(`Related: ${refs.map(([n, f]) => `\`${n}\` points at ${f.ref} (embed with \`?select=*,${f.ref}(*)\`)`).join('; ')}.`, '');
-    if (spec.stream) out.push(`Streamed to: ${describeRooms(spec).join(', ')}. Subscribe to those rooms (section 7) to see changes live instead of polling.`, '');
+    if (spec.stream) out.push(`${spec.stream.rooms.length ? `Streamed to: ${describeRooms(spec).join(', ')}.` : 'Row changes are not streamed.'}${describeEmits(spec)} Subscribe to those rooms (section 7) to see changes live instead of polling.`, '');
   }
   if (!specs.length) out.push('No models exist yet.', '');
   out.push('## 5. Custom endpoints', '');
@@ -96,7 +96,7 @@ export function buildFrontendBrief(specsRaw: ModelSpec[], baseUrl: string, devel
       out.push(`Models marked "Streamed to" push their changes. Open ONE connection for all rooms you show (\`<model>:<id>\` such as \`project:7\`, \`tenant\`, \`user:<id>\`):`, '', '```ts',
         `const client = createClient({ baseUrl: '${baseUrl}', token });`,
         `const stop = client.subscribe(['${live[0] ? roomExample(live[0]) : 'tenant'}'], {`,
-        '  onEvent: (e) => { /* e.type "task.updated", e.row is the full row when you may read it, otherwise refetch e.id */ },',
+        '  onEvent: (e) => { /* e.type "task.updated": e.row is the full row when you may read it, otherwise refetch e.id. A named event such as "task.completed" has no row: use e.data (it is the same for everyone in the room) */ },',
         '  onReset: () => { /* missed too much: refetch the list */ }',
         '});', '```', '',
         'Load the list first with GET, then apply events on top (dedupe by `id`; update in place by row `id`; remove on `deleted`). Without the typed client, browsers use `POST /api/v1/stream/ticket` and `EventSource`. A room you may not read returns 404.');

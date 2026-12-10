@@ -153,4 +153,27 @@ describe('extension database access', () => {
     assert.equal(op[0]?.suggestion, 'read');
     assert.deepEqual(validateAccess({ ...base, access: { ticket: ['read'] } }, specs, 'extensions/t.ts'), []);
   });
+
+  it('ctx.emit publishes declared events into rooms the caller can read, in the caller\'s tenant', async () => {
+    const decl = "{ ticket: ['create'] }, emits: ['ticket.flagged']";
+    const made = await call(decl, `async (ctx) => { const t = await ctx.db.ticket.create({ title: 'Flag me' }); await ctx.emit('ticket:' + t.id, 'ticket.flagged', { by: 'x' }); await ctx.emit('tenant', 'ticket.flagged'); return t.id; }`);
+    assert.equal(made.ok, true, JSON.stringify(made.problems));
+    assert.deepEqual(made.db?.events.map((e) => e.type), ['ticket.flagged', 'ticket.flagged']);
+    const id = made.result as string;
+    const { rows } = await scratch.client.query("SELECT room, type, source, data FROM events.outbox WHERE op = 'event' AND type = 'ticket.flagged' AND room = $1", ['ticket:' + id]);
+    assert.deepEqual(rows[0], { room: 'ticket:' + id, type: 'ticket.flagged', source: 'extension', data: { by: 'x' } });
+    const foreign = await call(decl, `async (ctx) => ctx.emit('ticket:' + ${JSON.stringify(id)}, 'ticket.flagged', {})`, { scope: 'globex' });
+    assert.equal(foreign.problems[0]?.code, 'not_found');
+    const undeclared = await call(decl, "async (ctx) => ctx.emit('tenant', 'ticket.other', {})");
+    assert.equal(undeclared.problems[0]?.code, 'permission_denied');
+    assert.match(undeclared.problems[0]?.hint ?? '', /emits/);
+    const dry = await call(decl, "async (ctx) => ctx.emit('tenant', 'ticket.flagged', {})", { scope: 'acme' }, true);
+    assert.equal(dry.db?.rolled_back, true);
+  });
+
+  it('check rejects malformed emits names', () => {
+    const base = { kind: 'endpoint', route: '/t', method: 'POST', role: 'web_user', summary: 's' } as Declaration;
+    assert.equal(validateAccess({ ...base, emits: ['Shipped'] }, specs, 'extensions/t.ts').length, 1);
+    assert.deepEqual(validateAccess({ ...base, emits: ['order.shipped'] }, specs, 'extensions/t.ts'), []);
+  });
 });

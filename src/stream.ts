@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { problem, type Problem } from './problem.js';
 import type { NexusUser } from './auth.js';
-import type { ModelSpec } from './models/spec.js';
+import type { ModelSpec, StreamRoom } from './models/spec.js';
 import { qi } from './models/compile.js';
 
 // Live updates over Server-Sent Events. Changes are written to events.outbox by a trigger in the same transaction;
@@ -22,7 +22,8 @@ export interface StreamOptions {
   tickMs?: number;
 }
 
-interface OutboxRow { id: number; tenant_id: string | null; room: string; model: string; row_id: number; op: 'create' | 'update' | 'delete'; at: Date; request_id: string | null }
+interface OutboxRow { id: number; tenant_id: string | null; room: string; model: string; row_id: number | null; op: 'create' | 'update' | 'delete' | 'event'; at: Date; request_id: string | null; type: string | null; data: unknown; source: string | null }
+const COLUMNS = 'id::float8 AS id, tenant_id, room, model, row_id::float8 AS row_id, op, at, request_id, type, data, source';
 interface Sub {
   id: string;
   user: NexusUser;
@@ -39,16 +40,24 @@ interface Sub {
 export interface Opened { problem?: Problem; takeover?: (res: http.ServerResponse) => void }
 
 // The events a write would emit, computed from the rows it returned. Used by `try`, which rolls back, so nothing is in the outbox.
-export function predictEvents(spec: ModelSpec, method: string, rows: unknown): Array<{ room: string; type: string }> {
+export function predictEvents(spec: ModelSpec, method: string, rows: unknown): Array<{ room: string; type: string; conditional?: boolean }> {
   const op = method === 'POST' ? 'create' : method === 'PATCH' ? 'update' : method === 'DELETE' ? 'delete' : undefined;
   const stream = spec.stream;
-  if (!stream || !op || !Array.isArray(rows) || !(stream.events ?? ['create', 'update', 'delete']).includes(op)) return [];
-  const type = `${spec.name}.${op}d`;
-  const out: Array<{ room: string; type: string }> = [];
+  if (!stream || !op || !Array.isArray(rows)) return [];
+  const roomOf = (r: StreamRoom, row: Record<string, unknown>): string => 'ref' in r ? `${spec.fields[r.ref]?.ref}:${row[r.ref]}` : 'self' in r ? `${spec.name}:${row.id}` : 'tenant' in r ? 'tenant' : `user:${row[r.user]}`;
+  const out: Array<{ room: string; type: string; conditional?: boolean }> = [];
+  const valid = (room: string): boolean => !room.endsWith(':null') && !room.endsWith(':undefined');
   for (const row of rows as Array<Record<string, unknown>>) {
-    for (const r of stream.rooms) {
-      const room = 'ref' in r ? `${spec.fields[r.ref]?.ref}:${row[r.ref]}` : 'self' in r ? `${spec.name}:${row.id}` : 'tenant' in r ? 'tenant' : `user:${row[r.user]}`;
-      if (!room.endsWith(':null') && !room.endsWith(':undefined')) out.push({ room, type });
+    if ((stream.events ?? ['create', 'update', 'delete']).includes(op)) {
+      for (const r of stream.rooms) {
+        const room = roomOf(r, row);
+        if (valid(room)) out.push({ room, type: `${spec.name}.${op}d` });
+      }
+    }
+    // A condition cannot be evaluated without the old row, so these are flagged: they fire only if "when" holds.
+    for (const e of stream.emit ?? []) {
+      const room = roomOf(e.room, row);
+      if (e.on === op && valid(room)) out.push({ room, type: e.name, ...(e.when ? { conditional: true } : {}) });
     }
   }
   return out;
@@ -132,7 +141,7 @@ export function createStreamHub(options: StreamOptions) {
   }
 
   async function payload(sub: Sub, row: OutboxRow, cache: Map<string, Promise<unknown>>): Promise<Record<string, unknown> | undefined> {
-    if (row.op === 'delete') return undefined;
+    if (row.op === 'delete' || row.op === 'event' || row.row_id === null) return undefined;
     const spec = (await specs()).find((s) => s.name === row.model);
     if (!spec) return undefined;
     // Without access rules every member of the tenant may read the row, so it is fetched once and shared.
@@ -146,6 +155,10 @@ export function createStreamHub(options: StreamOptions) {
   async function deliver(sub: Sub, row: OutboxRow, cache: Map<string, Promise<unknown>>): Promise<void> {
     if (sub.closed || row.id <= sub.lastId) return;
     sub.lastId = row.id;
+    if (row.op === 'event') {
+      write(sub, `id: ${row.id}\nevent: ${row.type}\ndata: ${JSON.stringify({ type: row.type, room: row.room, model: row.model, ...(row.row_id !== null ? { id: row.row_id } : {}), source: row.source, data: row.data, at: row.at, ...(row.request_id ? { request_id: row.request_id } : {}) })}\n\n`);
+      return;
+    }
     let data: Record<string, unknown> = { model: row.model, id: row.row_id, op: row.op, room: row.room, at: row.at, ...(row.request_id ? { request_id: row.request_id } : {}) };
     try { const full = await payload(sub, row, cache); if (full) data = { ...data, row: full }; } catch { /* id-only notification */ }
     write(sub, `id: ${row.id}\nevent: ${row.model}.${EVENT_NAMES[row.op]}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -163,7 +176,7 @@ export function createStreamHub(options: StreamOptions) {
       do {
         again = false;
         for (;;) {
-          const rows = (await options.pool.query('SELECT id::float8 AS id, tenant_id, room, model, row_id::float8 AS row_id, op, at, request_id FROM events.outbox WHERE id > $1 ORDER BY id LIMIT 500', [cursor])).rows as OutboxRow[];
+          const rows = (await options.pool.query(`SELECT ${COLUMNS} FROM events.outbox WHERE id > $1 ORDER BY id LIMIT 500`, [cursor])).rows as OutboxRow[];
           if (!rows.length) break;
           for (const row of rows) {
             const cache = new Map<string, Promise<unknown>>();
@@ -255,7 +268,7 @@ export function createStreamHub(options: StreamOptions) {
             const pruned = Number((await options.pool.query(`SELECT value::float8 AS v FROM events.state WHERE key = 'pruned_up_to'`)).rows[0]?.v ?? 0);
             if (after < pruned) { write(sub, 'event: reset\ndata: {"detail":"Events before this point were removed; refetch the data you show"}\n\n'); sub.lastId = cursor; }
             else {
-              const rows = (await options.pool.query('SELECT id::float8 AS id, tenant_id, room, model, row_id::float8 AS row_id, op, at, request_id FROM events.outbox WHERE id > $1 AND room = ANY($2) AND ($3::uuid IS NULL OR tenant_id IS NULL OR tenant_id = $3) ORDER BY id LIMIT 1000', [after, rooms, user.tenantId ?? null])).rows as OutboxRow[];
+              const rows = (await options.pool.query(`SELECT ${COLUMNS} FROM events.outbox WHERE id > $1 AND room = ANY($2) AND ($3::uuid IS NULL OR tenant_id IS NULL OR tenant_id = $3) ORDER BY id LIMIT 1000`, [after, rooms, user.tenantId ?? null])).rows as OutboxRow[];
               const cache = new Map<string, Promise<unknown>>();
               for (const row of rows) sub.chain = sub.chain.then(() => deliver(sub, row, cache)).catch(() => undefined);
             }

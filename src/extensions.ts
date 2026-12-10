@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { build, type Plugin } from 'esbuild';
 import { Ajv, type ErrorObject } from 'ajv';
 import { didYouMean, problem, type FieldError, type Problem, type ProblemCode } from './problem.js';
-import { OPERATIONS, type Access, type DbCall, type DbProvider, type DbReply, type DbSession, type DbWrite } from './ext-db.js';
+import { OPERATIONS, type Access, type DbCall, type DbProvider, type DbReply, type DbSession, type DbWrite, type EmittedEvent } from './ext-db.js';
 import type { ModelSpec } from './models/spec.js';
 
 // Extension code, from source to a checked run: bundle (esbuild, SDK baked in) -> inspect in the runner (the modeler
@@ -25,6 +25,7 @@ export interface Declaration {
   output?: Record<string, unknown>;
   timeoutMs?: number;
   access?: Access;
+  emits?: string[];
 }
 export interface LogEntry { message: string; data?: unknown }
 export interface Caller { sub: string; role: string; scope?: string; tenantId?: string }
@@ -37,7 +38,7 @@ export interface TryExtensionResult {
   duration_ms: number;
   declaration?: Declaration;
   as: { role: string; scope?: string };
-  db?: { operations: number; writes: DbWrite[]; rolled_back: boolean };
+  db?: { operations: number; writes: DbWrite[]; events: EmittedEvent[]; rolled_back: boolean };
 }
 
 export interface Bundle { code: string; map?: SourceMap }
@@ -235,17 +236,22 @@ export const extensionPath = (d: Declaration): string => `/api/v1/x${d.route}`;
 const coercingAjv = new Ajv({ allErrors: true, strict: false, coerceTypes: true });
 
 export interface InvokeOptions { runnerUrl: string; file: string; bundle: Bundle; declaration: Declaration; input: unknown; caller: Caller; db?: DbProvider; dryRun?: boolean; requestId?: string }
-export interface InvokeResult { ok: boolean; problems: Problem[]; result?: unknown; logs: LogEntry[]; duration_ms: number; db?: { operations: number; writes: DbWrite[]; rolled_back: boolean } }
+export interface InvokeResult { ok: boolean; problems: Problem[]; result?: unknown; logs: LogEntry[]; duration_ms: number; db?: { operations: number; writes: DbWrite[]; events: EmittedEvent[]; rolled_back: boolean } }
 
 // What the endpoint declared it may touch, or a hint on how to declare it.
-const hasAccess = (d: Declaration): boolean => Object.values(d.access ?? {}).some((ops) => ops.length > 0);
+const hasAccess = (d: Declaration): boolean => Object.values(d.access ?? {}).some((ops) => ops.length > 0) || !!d.emits?.length;
 
 // access names real models and real operations; checked on every plan/check so a removed model cannot leave a stale grant.
 export function validateAccess(declaration: Declaration, specs: ModelSpec[], file: string): Problem[] {
   const problems: Problem[] = [];
+  const emits = declaration.emits;
+  if (emits !== undefined) {
+    const bad = !Array.isArray(emits) ? 'emits must be a list of event names' : emits.find((e) => typeof e !== 'string' || !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(e) || e.length > 40);
+    if (bad !== undefined) problems.push(problem('extension_invalid', typeof bad === 'string' && Array.isArray(emits) ? `"${bad}" is not a valid event name` : String(bad), "Event names look like order.shipped (lower case, a dot, at most 40 characters): emits: ['order.shipped']", { location: { file, pointer: '/emits' } }));
+  }
   const access = declaration.access;
   if (access === undefined) return problems;
-  if (!access || typeof access !== 'object' || Array.isArray(access)) return [problem('extension_invalid', 'access must be an object of model -> operations', "Use access: { ticket: ['read', 'update'] }", { location: { file, pointer: '/access' } })];
+  if (!access || typeof access !== 'object' || Array.isArray(access)) return [...problems, problem('extension_invalid', 'access must be an object of model -> operations', "Use access: { ticket: ['read', 'update'] }", { location: { file, pointer: '/access' } })];
   for (const [model, ops] of Object.entries(access)) {
     const pointer = `/access/${model}`;
     if (!specs.some((s) => s.name === model)) {
@@ -286,7 +292,7 @@ export async function invokeEndpoint(o: InvokeOptions): Promise<InvokeResult> {
   let session: DbSession | undefined;
   if (o.db && hasAccess(declaration)) {
     try {
-      session = await o.db.open(caller, { access: declaration.access as Access, timeoutMs, source: `extension:${declaration.route}`, ...(o.requestId ? { requestId: o.requestId } : {}), ...(o.dryRun ? { dryRun: true } : {}) });
+      session = await o.db.open(caller, { access: declaration.access ?? {}, ...(declaration.emits ? { emits: declaration.emits } : {}), timeoutMs, source: `extension:${declaration.route}`, ...(o.requestId ? { requestId: o.requestId } : {}), ...(o.dryRun ? { dryRun: true } : {}) });
     } catch (e) {
       return early([dbOpenFailure(e as { code?: string; message: string }, file, as)]);
     }
@@ -304,7 +310,7 @@ export async function invokeEndpoint(o: InvokeOptions): Promise<InvokeResult> {
     try { await session.finish(outcome.ok); } catch (e) {
       return { ...outcome, ok: false, problems: [problem('extension_failed', `The database transaction could not be completed: ${(e as Error).message}`, 'Nothing was saved. Retry; if it persists, the write conflicts with another change', { location: { file }, context: { as } })] };
     }
-    outcome = { ...outcome, db: { operations: session.operations, writes: [...session.writes], rolled_back: !outcome.ok || !!o.dryRun } };
+    outcome = { ...outcome, db: { operations: session.operations, writes: [...session.writes], events: [...session.events], rolled_back: !outcome.ok || !!o.dryRun } };
   }
   return outcome;
 }

@@ -20,6 +20,12 @@
       "type": "object",
       "description": "The models and operations the handler may use through ctx.db, as the caller. Deny by default: no access means no ctx.db. Enforced by Nexus on every call and shown in the plan for review.",
       "additionalProperties": { "type": "array", "items": { "enum": ["read", "create", "update", "delete"] }, "minItems": 1, "uniqueItems": true }
+    },
+    "emits": {
+      "type": "array",
+      "description": "Named events the handler may publish with ctx.emit (deny by default). Names look like order.shipped. Shown in the plan.",
+      "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$", "maxLength": 40 },
+      "uniqueItems": true
     }
   },
   "definitions": {

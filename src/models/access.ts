@@ -29,7 +29,7 @@ interface Splice { at: number; length: number; text: string }
 const columnsOf = (spec: ModelSpec): string[] => [...SYSTEM_COLUMNS.filter((c) => c !== 'nexus_tenant_id' || (spec.tenancy ?? 'tenant') === 'tenant'), ...Object.keys(spec.fields)];
 const kindOf = (node: Node): string => Object.keys(node)[0] as string;
 
-export function compileCondition(raw: string, own: ModelSpec, lookup: (name: string) => ModelSpec | undefined, modelNames: string[]): CompiledCondition {
+export function compileCondition(raw: string, own: ModelSpec, lookup: (name: string) => ModelSpec | undefined, modelNames: string[], qualifiers?: string[]): CompiledCondition {
   const issues: AccessIssue[] = [];
   const tables = new Set<string>();
   const splices: Splice[] = [];
@@ -49,7 +49,7 @@ export function compileCondition(raw: string, own: ModelSpec, lookup: (name: str
   }
 
   type Scope = Map<string, ModelSpec>;
-  const top: Scope = new Map([[own.name, own]]);
+  const top: Scope = new Map((qualifiers ?? [own.name]).map((q) => [q, own] as [string, ModelSpec]));
 
   const unknownColumn = (name: string, candidates: string[], where: string) => {
     const s = didYouMean(name, candidates);
@@ -64,6 +64,7 @@ export function compileCondition(raw: string, own: ModelSpec, lookup: (name: str
       return;
     }
     if (parts.includes('*')) { if (parts.length === 1) return; }
+    if (parts.length === 1 && qualifiers) { bad(`column "${parts[0]}" needs old. or new.`, `Write ${qualifiers.map((q) => `${q}.${parts[0]}`).join(' or ')}`); return; }
     if (parts.length === 1) {
       const name = parts[0] as string;
       for (const scope of scopes) {

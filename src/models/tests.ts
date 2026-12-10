@@ -86,8 +86,8 @@ export async function outboxMark(client: pg.Client): Promise<number> {
   return Number((await client.query('SELECT coalesce(max(id), 0)::float8 AS m FROM events.outbox')).rows[0].m);
 }
 export async function outboxSince(client: pg.Client, afterId: number): Promise<EmittedEvent[]> {
-  const r = await client.query('SELECT room, model, op, row_id::float8 AS row_id, tenant_id FROM events.outbox WHERE id > $1 ORDER BY id', [afterId]);
-  return r.rows.map((x) => ({ room: x.room as string, type: `${x.model}.${PAST[x.op as string]}`, model: x.model as string, row_id: Number(x.row_id), tenant_id: (x.tenant_id as string | null) ?? null }));
+  const r = await client.query('SELECT room, model, op, type, row_id::float8 AS row_id, tenant_id FROM events.outbox WHERE id > $1 ORDER BY id', [afterId]);
+  return r.rows.map((x) => ({ room: x.room as string, type: x.op === 'event' ? (x.type as string) : `${x.model}.${PAST[x.op as string]}`, model: x.model as string, row_id: Number(x.row_id), tenant_id: (x.tenant_id as string | null) ?? null }));
 }
 
 export async function runModelTests(client: pg.Client, specsRaw: ModelSpec[]): Promise<ModelTestResult> {

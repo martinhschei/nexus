@@ -74,7 +74,8 @@ const ctx = Object.freeze({
   db,
   tx,
   fail: (failCode, detail, options) => { throw new Fail(failCode, detail, options); },
-  log: addLog
+  log: addLog,
+  emit: async (room, type, data) => { await rpc({ kind: 'emit', room, type, data }); }
 });
 
 let mod;

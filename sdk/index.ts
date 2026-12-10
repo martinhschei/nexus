@@ -48,6 +48,9 @@ export interface Capabilities {
   /** Stops the handler and returns an RFC 9457 problem. Write `throw ctx.fail(...)` so TypeScript knows the code after it is unreachable. Extension codes start with `x_`. */
   fail(code: FailCode, detail: string, options?: FailOptions): never;
   log(message: string, data?: Json): void;
+  /** Pushes a named event (declared in `emits`) to everyone in a room, e.g. ctx.emit('project:7', 'task.completed', { title }).
+   *  The caller must be able to read the room's row. Part of the call's transaction: no event if the call fails. Data goes to every room member, so send only what they may all see. */
+  emit(room: string, type: string, data?: Record<string, Json>): Promise<void>;
 }
 
 export interface EndpointDeclaration<I = Json, O = Json> {
@@ -67,6 +70,8 @@ export interface EndpointDeclaration<I = Json, O = Json> {
   timeoutMs?: number;
   /** What `ctx.db` may touch, as the caller. Deny by default: without `access` there is no database access. Shown in the plan. */
   access?: Access;
+  /** Named events the handler may publish with `ctx.emit`. Deny by default. Shown in the plan. */
+  emits?: string[];
   handler(ctx: Capabilities, input: I): Promise<O> | O;
 }
 

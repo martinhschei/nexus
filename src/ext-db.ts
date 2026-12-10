@@ -23,10 +23,12 @@ const CONDITION_OPERATORS: Record<string, string> = { eq: '=', neq: '<>', gt: '>
 
 export type DbCall =
   | { kind: 'op'; model: string; method: string; args: unknown[] }
+  | { kind: 'emit'; room: string; type: string; data?: unknown }
   | { kind: 'tx'; action: 'begin' | 'commit' | 'rollback' };
 export interface DbFailure { code: string; detail: string; hint?: string; field?: string; status?: number }
 export type DbReply = { ok: true; value: unknown } | { ok: false; error: DbFailure };
 export interface DbWrite { model: string; operation: 'create' | 'update' | 'delete'; id: unknown }
+export interface EmittedEvent { room: string; type: string }
 export interface SessionCaller { sub: string; role: string; scope?: string; tenantId?: string }
 
 export interface DbSession {
@@ -34,9 +36,10 @@ export interface DbSession {
   /** Ends the invocation's transaction. Rolled back when `commit` is false or the session is a dry run. */
   finish(commit: boolean): Promise<void>;
   readonly writes: DbWrite[];
+  readonly events: EmittedEvent[];
   readonly operations: number;
 }
-export interface OpenOptions { access: Access; timeoutMs: number; dryRun?: boolean; requestId?: string; source?: string }
+export interface OpenOptions { access: Access; emits?: string[]; timeoutMs: number; dryRun?: boolean; requestId?: string; source?: string }
 export interface DbProvider { open(caller: SessionCaller, options: OpenOptions): Promise<DbSession> }
 
 const fail = (code: string, detail: string, hint?: string, extra: Partial<DbFailure> = {}): DbReply => ({ ok: false, error: { code, detail, ...(hint ? { hint } : {}), ...extra } });
@@ -170,9 +173,10 @@ export interface SessionInput {
   specs: ModelSpec[];
   caller: SessionCaller & { sub: string };
   access: Access;
+  emits?: string[];
+  requestId?: string;
   timeoutMs: number;
   dryRun: boolean;
-  requestId?: string;
   source?: string;
   release?: () => void;
 }
@@ -182,7 +186,8 @@ export async function openSession(input: SessionInput): Promise<DbSession> {
   if (!ROLES.includes(caller.role)) throw new Error(`Unknown role ${caller.role}`);
   const claims = JSON.stringify({ role: caller.role, sub: caller.sub, ...(caller.tenantId ? { nexus_tenant_id: caller.tenantId } : {}), ...(input.requestId ? { request_id: input.requestId } : {}), source: input.source ?? 'extension' });
   const writes: DbWrite[] = [];
-  const marks: number[] = [];
+  const events: EmittedEvent[] = [];
+  const marks: Array<{ writes: number; events: number }> = [];
   let operations = 0;
   let queue: Promise<unknown> = Promise.resolve();
   let finished = false;
@@ -212,16 +217,56 @@ export async function openSession(input: SessionInput): Promise<DbSession> {
     }
   }
 
+  // ctx.emit: only events the endpoint declared, only into rooms the caller can read, always inside the caller's tenant.
+  async function emit(call: Extract<DbCall, { kind: 'emit' }>): Promise<DbReply> {
+    const { room, type, data } = call;
+    if (!input.emits?.includes(type)) {
+      return fail('permission_denied', `This endpoint did not declare the event "${String(type)}"`, `Add emits: ['${String(type)}'] to defineEndpoint, then check again`, { status: 403 });
+    }
+    if (typeof room !== 'string' || !/^(tenant|user:[0-9a-f-]{36}|[a-z][a-z0-9_]*:[0-9]{1,18})$/.test(room)) {
+      return fail('validation_failed', `"${String(room)}" is not a room name`, 'Rooms look like project:7, tenant or user:<user id>');
+    }
+    if (data !== undefined && !isObject(data)) return fail('validation_failed', 'ctx.emit data must be an object', 'ctx.emit("project:7", "task.completed", { title })');
+    if (++operations > MAX_OPERATIONS) return fail('x_db_limit', `More than ${MAX_OPERATIONS} database operations in one call`, 'Emit fewer events per call');
+    await client.query('SAVEPOINT nx_op');
+    try {
+      let readable: boolean;
+      if (room === 'tenant') readable = !!caller.tenantId;
+      else if (room.startsWith('user:')) readable = (await client.query('SELECT 1 FROM api.users WHERE id = $1', [room.slice(5)])).rowCount === 1;
+      else {
+        const [model, id] = room.split(':') as [string, string];
+        if (!specs.some((s) => s.name === model)) {
+          await client.query('RELEASE SAVEPOINT nx_op');
+          return fail('not_found', `No such room: ${room}`, `Known models: ${specs.map((s) => s.name).join(', ') || '(none)'}`);
+        }
+        readable = (await client.query(`SELECT 1 FROM api.${qi(model)} WHERE "id" = $1`, [id])).rowCount === 1;
+      }
+      if (!readable) {
+        await client.query('RELEASE SAVEPOINT nx_op');
+        return fail('not_found', `No such room: ${room}`, 'The caller must be able to read the row the room names (a missing or invisible row looks the same)', { status: 404 });
+      }
+      await client.query('SELECT events.emit_event($1, $2, $3::jsonb)', [room, type, JSON.stringify(data ?? {})]);
+      await client.query('RELEASE SAVEPOINT nx_op');
+      events.push({ room, type });
+      return { ok: true, value: null };
+    } catch (error) {
+      await client.query('ROLLBACK TO SAVEPOINT nx_op');
+      await client.query('RELEASE SAVEPOINT nx_op');
+      return fail('validation_failed', `Could not emit "${type}": ${(error as Error).message}`, 'Event names look like order.shipped; rooms look like project:7');
+    }
+  }
+
   async function run(call: DbCall): Promise<DbReply> {
     if (call.kind === 'tx') {
-      if (call.action === 'begin') { marks.push(writes.length); await client.query(`SAVEPOINT nx_tx_${marks.length}`); return { ok: true, value: null }; }
+      if (call.action === 'begin') { marks.push({ writes: writes.length, events: events.length }); await client.query(`SAVEPOINT nx_tx_${marks.length}`); return { ok: true, value: null }; }
       if (!marks.length) return fail('validation_failed', 'ctx.tx ended without being started');
       const depth = marks.length;
-      const mark = marks.pop() as number;
+      const mark = marks.pop() as { writes: number; events: number };
       if (call.action === 'commit') await client.query(`RELEASE SAVEPOINT nx_tx_${depth}`);
-      else { await client.query(`ROLLBACK TO SAVEPOINT nx_tx_${depth}`); await client.query(`RELEASE SAVEPOINT nx_tx_${depth}`); writes.length = mark; }
+      else { await client.query(`ROLLBACK TO SAVEPOINT nx_tx_${depth}`); await client.query(`RELEASE SAVEPOINT nx_tx_${depth}`); writes.length = mark.writes; events.length = mark.events; }
       return { ok: true, value: null };
     }
+    if (call.kind === 'emit') return emit(call);
     const { model, method } = call;
     const spec = specs.find((s) => s.name === model);
     if (!spec) {
@@ -273,6 +318,7 @@ export async function openSession(input: SessionInput): Promise<DbSession> {
     call: (call) => { const next = queue.then(() => (finished ? fail('x_db_closed', 'The database session has ended') : run(call))); queue = next.catch(() => undefined); return next; },
     async finish(commit) { await queue; await end(commit && !input.dryRun); },
     writes,
+    events,
     get operations() { return operations; }
   };
 }
@@ -283,7 +329,7 @@ export function sharedProvider(client: pg.Client, specs: ModelSpec[], identify: 
   return {
     async open(caller, options) {
       const who = await identify(caller);
-      return openSession({ client, nested: true, specs, caller: { ...caller, ...who }, access: options.access, timeoutMs: options.timeoutMs, dryRun: options.dryRun ?? false, ...(options.requestId ? { requestId: options.requestId } : {}), ...(options.source ? { source: options.source } : {}) });
+      return openSession({ client, nested: true, specs, caller: { ...caller, ...who }, access: options.access, ...(options.emits ? { emits: options.emits } : {}), timeoutMs: options.timeoutMs, dryRun: options.dryRun ?? false, ...(options.requestId ? { requestId: options.requestId } : {}), ...(options.source ? { source: options.source } : {}) });
     }
   };
 }
@@ -302,7 +348,7 @@ export function pooledProvider(pool: pg.Pool, loadSpecs: () => Promise<ModelSpec
     async open(caller, options) {
       const specs = await loadSpecs();
       const client = await pool.connect();
-      return openSession({ client: client as unknown as pg.Client, nested: false, specs, caller, access: options.access, timeoutMs: options.timeoutMs, dryRun: options.dryRun ?? false, ...(options.requestId ? { requestId: options.requestId } : {}), ...(options.source ? { source: options.source } : {}), release: () => client.release() });
+      return openSession({ client: client as unknown as pg.Client, nested: false, specs, caller, access: options.access, ...(options.emits ? { emits: options.emits } : {}), timeoutMs: options.timeoutMs, dryRun: options.dryRun ?? false, ...(options.requestId ? { requestId: options.requestId } : {}), ...(options.source ? { source: options.source } : {}), release: () => client.release() });
     }
   };
 }

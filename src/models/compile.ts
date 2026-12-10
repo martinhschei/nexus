@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { DEFAULT_WRITE, compileCondition } from './access.js';
-import { USER_REF, normalize, type FieldSpec, type ModelSpec } from './spec.js';
+import { USER_REF, normalize, type FieldSpec, type ModelSpec, type StreamRoom } from './spec.js';
 
 // Spec -> SQL. Tables live in schema `app` (never exposed); the REST surface is the view `api.<name>`.
 // Every generated statement is deterministic so snapshots and diffs stay stable.
@@ -144,16 +144,28 @@ export const dropAccessSql = (spec: ModelSpec): string => `DROP FUNCTION IF EXIS
 export function streamSql(input: ModelSpec): string[] {
   const spec = normalize(input);
   if (!spec.stream) return [];
-  const descriptors = spec.stream.rooms.map((room) => {
+  const descriptor = (room: StreamRoom): Record<string, string | undefined> => {
     if ('ref' in room) return { k: 'ref', f: room.ref, m: spec.fields[room.ref]?.ref };
     if ('user' in room) return { k: 'user', f: room.user };
     return { k: 'self' in room ? 'self' : 'tenant' };
-  });
-  const ops = (spec.stream.events ?? []).map((e) => ({ create: 'INSERT', update: 'UPDATE', delete: 'DELETE' })[e]).join(' OR ');
-  return [`CREATE TRIGGER nexus_stream AFTER ${ops} ON app.${qi(spec.name)} FOR EACH ROW EXECUTE FUNCTION events.emit_change(${ql(JSON.stringify(descriptors))});`];
+  };
+  const out: string[] = [];
+  if (spec.stream.rooms.length) {
+    const ops = (spec.stream.events ?? []).map((e) => ({ create: 'INSERT', update: 'UPDATE', delete: 'DELETE' })[e]).join(' OR ');
+    out.push(`CREATE TRIGGER nexus_stream AFTER ${ops} ON app.${qi(spec.name)} FOR EACH ROW EXECUTE FUNCTION events.emit_change(${ql(JSON.stringify(spec.stream.rooms.map(descriptor)))});`);
+  }
+  // Named events: the condition is the trigger's WHEN clause, so a change that does not match costs nothing.
+  for (const e of spec.stream.emit ?? []) {
+    const when = e.when ? compileCondition(e.when, spec, () => undefined, [], ['old', 'new']).sql : undefined;
+    out.push(`CREATE TRIGGER ${qi(emitTrigger(e.name))} AFTER ${({ create: 'INSERT', update: 'UPDATE', delete: 'DELETE' })[e.on]} ON app.${qi(spec.name)} FOR EACH ROW${when ? ` WHEN (${when})` : ''} EXECUTE FUNCTION events.emit_named(${ql(JSON.stringify({ name: e.name, room: descriptor(e.room), data: e.data ?? [] }))});`);
+  }
+  return out;
 }
 
-export const dropStreamSql = (spec: ModelSpec): string => `DROP TRIGGER IF EXISTS nexus_stream ON app.${qi(spec.name)};`;
+const emitTrigger = (name: string): string => `nexus_emit_${name.replace(/\./g, '_')}`.slice(0, 63);
+
+export const dropStreamSql = (spec: ModelSpec): string =>
+  [`DROP TRIGGER IF EXISTS nexus_stream ON app.${qi(spec.name)};`, ...(spec.stream?.emit ?? []).map((e) => `DROP TRIGGER IF EXISTS ${qi(emitTrigger(e.name))} ON app.${qi(spec.name)};`)].join('\n');
 
 export function viewSql(spec: ModelSpec, lookup: Lookup): string[] {
   const cols = ['id', ...(isTenant(spec) ? ['nexus_tenant_id'] : []), 'nexus_user_id', 'external_id', ...fieldColumns(spec), 'created_at', 'updated_at'].map(qi).join(', ');

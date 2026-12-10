@@ -155,7 +155,7 @@ export function buildClient(specsRaw: ModelSpec[]): string {
   out.push(`export type Filter<T> = { [K in keyof T]?: string }; // e.g. { tier: 'eq.pro' }; see the guide for operators`);
   out.push(`export interface ListOptions<T> { filter?: Filter<T>; select?: Array<keyof T & string>; order?: string; limit?: number; offset?: number }`);
   out.push(`/** One live update. \`row\` is present only when this user may read it; otherwise fetch the row by id. Deletes carry the id only. */`);
-  out.push(`export interface StreamEvent { eventId: string; type: string; model: string; id: number | string; op: 'create' | 'update' | 'delete'; room: string; row?: Record<string, unknown>; at?: string; request_id?: string }`, '');
+  out.push(`export interface StreamEvent { eventId: string; type: string; model: string; id?: number | string; op?: 'create' | 'update' | 'delete'; room: string; row?: Record<string, unknown>; source?: 'system' | 'extension'; data?: Record<string, unknown>; at?: string; request_id?: string }`, '');
   for (const spec of specs) {
     const name = cap(spec.name);
     const required = new Set(requiredFields(spec));
@@ -249,6 +249,11 @@ export function describeRooms(spec: ModelSpec): string[] {
   });
 }
 
+export function describeEmits(spec: ModelSpec): string {
+  const list = (spec.stream?.emit ?? []).map((e) => `\`${e.name}\` (to ${describeRooms({ ...spec, stream: { rooms: [e.room] } } as ModelSpec)[0]}${e.data?.length ? `, data: ${e.data.join(', ')}` : ''})`);
+  return list.length ? ` Named events: ${list.join('; ')}.` : '';
+}
+
 const LIVE_GUIDE = (baseUrl: string): string[] => [
   '### Live updates (stream)', '',
   'To push changes to people who are watching something (a board, an order, a feed, a price), add `"stream"` to the model whose changes should be pushed. No code, no extension. A **room** is a row, named `<model name>:<id>`: `project:7`, `order:5`, `ticker:3` (a model called `pb_project` gives `pb_project:7`); or the keyword `tenant`, or `user:<id>`. Events are named `<model name>.created|updated|deleted` in the same way. You may join a room if you can read that row (the model\'s `access` rules decide), so authentication is the same as everywhere else.',
@@ -266,7 +271,10 @@ const LIVE_GUIDE = (baseUrl: string): string[] => [
   `**Subscribe:** \`GET ${baseUrl}/api/v1/stream?room=project:7,tenant\` with the bearer token (Server-Sent Events, up to 20 rooms per connection; use one connection for all rooms). A room you cannot read answers 404. Frames: \`id: <n>\`, \`event: task.created|updated|deleted\`, \`data: {model, id, op, room, row?}\`. **\`row\` is present only if this subscriber may read it**; otherwise only the id arrives and the client should GET the row, which then decides. Deletes carry only the id. A row that moves to another room is an \`updated\` in the new room and a \`deleted\` in the old one.`,
   `**Browsers** cannot send headers with \`EventSource\`: \`POST ${baseUrl}/api/v1/stream/ticket\` with \`{"rooms":["project:7"]}\` returns a single-use \`ticket\` (valid 30 s); open \`${baseUrl}/api/v1/stream?ticket=<ticket>\`. The typed client's \`subscribe(rooms, handlers)\` does this, reconnects and resumes for you.`,
   '**Reliability:** events are written in the same transaction as the change (a rollback sends nothing) and kept 24 hours. On reconnect send `Last-Event-ID` (EventSource does it itself) to receive what was missed; an `event: reset` means too much was missed, so refetch. Treat events as at-least-once and dedupe by `id`. Other events: `left` (you can no longer read a room), `auth_expired` (reconnect with a new token), `overflow` (too slow, reconnect). Limit: 20 open streams per user.',
-  'Do not write an extension or polling for this.', ''
+  'Do not write an extension or polling for this.', '',
+  '**Named events (system-sent).** Row events say "something changed". When the app needs to say something specific ("task completed", "order shipped"), declare a named event in `stream.emit`; Nexus sends it when the change matches, with no code:',
+  '`"stream": {"emit": [{"name": "task.completed", "on": "update", "when": "old.status <> \'done\' AND new.status = \'done\'", "room": {"ref": "project"}, "data": ["title", "status"]}]}` (`rooms` may then be omitted).',
+  '`name`: `<thing>.<what happened>`, lower case, not `<this model>.created|updated|deleted`. `on`: `create`, `update` or `delete`. `when` (optional): a condition on this one row, written with `old.<field>` and `new.<field>` (`old` does not exist on create, `new` not on delete; no subqueries). `room`: same choices as `rooms`. `data`: the fields to include (default none; never sensitive fields). Subscribers receive `event: task.completed`, `data: {type, room, model, id, source: "system", data: {title, status}}`. **Every member of the room receives `data`**, so list only fields all of them may see (it is not filtered per person like `row`). For anything a condition on one row cannot say, use an extension (`ctx.emit`). Users cannot publish events.', ''
 ];
 
 export function buildGuide(specsRaw: ModelSpec[], baseUrl: string, development: boolean, exts: Declaration[] = []): string {
@@ -354,6 +362,7 @@ export function buildGuide(specsRaw: ModelSpec[], baseUrl: string, development: 
     '});',
     '```',
     `- Only \`@nexus/sdk\` can be imported (types: ${baseUrl}/api/v1/sdk.ts; declaration schema: ${baseUrl}/api/v1/extension.schema.json). No other packages, no network, no file access, no environment variables; a call is limited to 2 s by default (\`timeoutMs\`, max 10000), 128 MB and 1 MiB. Data access is only through \`ctx.db\` (next point).`,
+    "- **Push a live event:** declare `emits: ['task.completed']` and call `await ctx.emit('project:7', 'task.completed', { title })` (room = `<model>:<id>` the caller can read, `tenant`, or `user:<id>`). Same transaction as your writes (no event if the call fails); subscribers get it as `event: task.completed` with `source: \"extension\"`. Data reaches every room member, so send only what all may see. Prefer a model's `stream.emit` when a condition on one row is enough. `try` reports `db.events`.",
     "- **Data from an endpoint:** declare what it may touch with `access: { ticket: ['read', 'update'], comment: ['create'] }` (operations: read = list/get/count, create, update, delete = remove). No `access` means no `ctx.db`; check fails if it names an unknown model, and the plan lists it for review. Then `ctx.db.ticket.list({where:{status:'open'}, order:'created_at.desc', limit:50})`, `.get(id)`, `.count(where)`, `.create(values)`, `.update(id, patch)`, `.remove(id)`. Everything runs AS THE CALLER: the same tenant isolation, grants and constraints as the data API (another tenant's rows are invisible: get gives null, update/remove give not_found); `nexus_tenant_id` and `nexus_user_id` are set for you and cannot be written; a violated rule comes back as the usual problem. One call is ONE transaction: it commits when the handler returns a valid result and rolls back if it fails; use `ctx.tx(async ({db}) => ...)` for a part you want to recover from. Limits: 200 operations per call, 1000 rows per list (default 100). `try` runs on an empty scratch copy and never keeps anything; it reports `db.operations` and `db.writes`.",
     '- **Name endpoints for what they return, as a noun phrase a stranger would read correctly.** The name is the contract: `GET /x/todos-with-readers` (the todos I created, each with who has read it) is clear; `my-todo-reads` is not (it reads as "todos I have read"). Pattern: `<what is returned>[-with-<extra>|-by-<filter>]` for reads and `<verb>-<object>` for actions (`mark-todo-read`, `close-project`). Avoid `my-`/`get-`/`data`/`info`/`stuff` and names that could mean the reverse (reads vs readers). Put the exact meaning in `description`, including who is included ("only todos you created"). First ask whether an endpoint is needed at all: the data API already lists rows, filters them and embeds related rows (`GET /api/v1/data/todo?select=*,todo_read(*)`), and access rules already limit them to the caller. Write an extension only for logic a model cannot express.',
     '- **Never accept the caller\'s identity as input.** The authenticated user comes from the token. Do not add `userId`, `owner_id`, `created_by`, `tenant_id`, email or role of the caller to an endpoint input or a request body: a client could send someone else\'s, which is impersonation. Use `ctx.caller.sub` in extensions, let `nexus_user_id` fill itself in on rows, and express "my rows" as an access rule with `$caller`. A user id is only valid input when it names a *different* user (e.g. whom to share with), as a `ref: "user"` field. If you are about to request the caller\'s id from the client, stop and use the token instead.',
@@ -370,7 +379,7 @@ export function buildGuide(specsRaw: ModelSpec[], baseUrl: string, development: 
       const rules = [f.ref === USER_REF ? 'reference to a user (uuid, see GET /api/v1/users)' : f.ref ? `reference to ${f.ref}` : f.type, f.required ? (f.default === undefined ? 'required' : `default ${JSON.stringify(f.default)}`) : 'optional', f.unique ? 'unique' : '', f.values ? `one of ${f.values.join('|')}` : '', f.min !== undefined ? `min ${f.min}` : '', f.max !== undefined ? `max ${f.max}` : ''].filter(Boolean).join(', ');
       lines.push(`- \`${field}\` (${rules}): ${f.description}`);
     }
-    if (spec.stream) lines.push(`- Live: changes stream to ${describeRooms(spec).join(', ')} (events: ${(spec.stream.events ?? []).join(', ')}).`);
+    if (spec.stream) lines.push(`- Live: ${spec.stream.rooms.length ? `changes stream to ${describeRooms(spec).join(', ')} (events: ${(spec.stream.events ?? []).join(', ')}).` : 'no row changes are streamed.'}${describeEmits(spec)}`);
     lines.push('');
   }
   if (!specs.length) lines.push('No models are defined yet.', '');

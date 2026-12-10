@@ -55,7 +55,9 @@ export interface ModelSpec {
 // "tenant", or "user:<id>"; who may join is decided by who may read that row.
 export type StreamRoom = { ref: string } | { self: true } | { tenant: true } | { user: string };
 export const STREAM_EVENTS = ['create', 'update', 'delete'] as const;
-export interface StreamSpec { rooms: StreamRoom[]; events?: (typeof STREAM_EVENTS)[number][] }
+// A named event the system sends when a row changes in a particular way, e.g. a task becoming done.
+export interface StreamEmit { name: string; on: (typeof STREAM_EVENTS)[number]; when?: string; room: StreamRoom; data?: string[] }
+export interface StreamSpec { rooms: StreamRoom[]; events?: (typeof STREAM_EVENTS)[number][]; emit?: StreamEmit[] }
 
 const SPEC_KEYS = ['$schema', 'name', 'description', 'tenancy', 'classification', 'fields', 'unique', 'indexes', 'access', 'stream'];
 const FIELD_KEYS = ['type', 'ref', 'onDelete', 'description', 'required', 'default', 'unique', 'values', 'min', 'max', 'minLength', 'maxLength', 'pattern', 'precision', 'scale', 'classification', 'examples', 'unit'];
@@ -86,7 +88,7 @@ export function normalize(spec: ModelSpec): ModelSpec {
     ...(spec.unique?.length ? { unique: spec.unique } : {}),
     ...(spec.indexes?.length ? { indexes: spec.indexes } : {}),
     ...(spec.access && (spec.access.read || spec.access.write) ? { access: spec.access } : {}),
-    ...(spec.stream?.rooms?.length ? { stream: { rooms: spec.stream.rooms, events: [...(spec.stream.events ?? STREAM_EVENTS)].sort() as StreamSpec['events'] } } : {})
+    ...(spec.stream?.rooms?.length || spec.stream?.emit?.length ? { stream: { rooms: spec.stream.rooms ?? [], events: [...(spec.stream.events ?? STREAM_EVENTS)].sort() as StreamSpec['events'], ...(spec.stream.emit?.length ? { emit: spec.stream.emit } : {}) } } : {})
   };
 }
 
@@ -180,18 +182,17 @@ function validateStream(spec: Record<string, unknown>, models: Map<string, Model
   const stream = spec.stream;
   if (!stream || typeof stream !== 'object' || Array.isArray(stream)) { bad('/stream', 'must be an object', 'Example: { "rooms": [{ "ref": "project" }] }'); return; }
   const s = stream as Record<string, unknown>;
-  for (const key of Object.keys(s)) if (key !== 'rooms' && key !== 'events') bad(`/stream/${key}`, `unknown key "${key}"`, 'Use "rooms" and optionally "events"', didYouMean(key, ['rooms', 'events']));
+  for (const key of Object.keys(s)) if (key !== 'rooms' && key !== 'events' && key !== 'emit') bad(`/stream/${key}`, `unknown key "${key}"`, 'Use "rooms", and optionally "events" and "emit"', didYouMean(key, ['rooms', 'events', 'emit']));
   if (s.events !== undefined && (!Array.isArray(s.events) || !s.events.length || s.events.some((e) => !(STREAM_EVENTS as readonly string[]).includes(String(e))))) bad('/stream/events', `must be a non-empty list of ${STREAM_EVENTS.join(', ')}`, 'Omit "events" to stream all three');
-  if (!Array.isArray(s.rooms) || !s.rooms.length) { bad('/stream/rooms', 'must be a non-empty list of rooms', 'Rooms: { "ref": "<ref field>" } (the parent row), { "self": true }, { "tenant": true }, { "user": "<ref user field>" }'); return; }
+  if ((s.rooms !== undefined && !Array.isArray(s.rooms)) || (!(s.rooms as unknown[] | undefined)?.length && !s.emit)) { bad('/stream/rooms', 'must be a non-empty list of rooms', 'Rooms: { "ref": "<ref field>" } (the parent row), { "self": true }, { "tenant": true }, { "user": "<ref user field>" }'); return; }
   const fields = (spec.fields && typeof spec.fields === 'object' ? spec.fields : {}) as Record<string, FieldSpec>;
   const global = spec.tenancy === 'global';
   const seen = new Set<string>();
-  s.rooms.forEach((room, i) => {
-    const at = `/stream/rooms/${i}`;
+  const checkRoom = (room: unknown, at: string, dedupe: boolean): void => {
     if (!room || typeof room !== 'object' || Array.isArray(room) || Object.keys(room).length !== 1) { bad(at, 'each room is an object with exactly one key', 'Use { "ref": "project" }, { "self": true }, { "tenant": true } or { "user": "assignee" }'); return; }
     const [kind, value] = Object.entries(room)[0] as [string, unknown];
-    if (seen.has(`${kind}:${String(value)}`)) bad(at, 'duplicate room', 'List each room once');
-    seen.add(`${kind}:${String(value)}`);
+    if (dedupe && seen.has(`${kind}:${String(value)}`)) bad(at, 'duplicate room', 'List each room once');
+    if (dedupe) seen.add(`${kind}:${String(value)}`);
     if (kind === 'self') { if (value !== true) bad(at, '"self" must be true', '{ "self": true }'); return; }
     if (kind === 'tenant') {
       if (value !== true) bad(at, '"tenant" must be true', '{ "tenant": true }');
@@ -207,6 +208,49 @@ function validateStream(spec: Record<string, unknown>, models: Map<string, Model
       if (!field.required) bad(at, `field "${String(value)}" must be required`, 'Add "required": true so every row belongs to a room');
       if (!models.has(field.ref)) bad(at, `field "${String(value)}" points at unknown model "${field.ref}"`, 'Fix the ref first');
     } else if (field.ref !== USER_REF) bad(at, `field "${String(value)}" is not a "ref": "user" field`, 'A user room needs a field with "ref": "user"');
+  };
+  ((s.rooms as unknown[] | undefined) ?? []).forEach((room, i) => checkRoom(room, `/stream/rooms/${i}`, true));
+  if (s.emit !== undefined) validateEmit(s.emit, spec, fields, models, checkRoom, bad);
+}
+
+const EVENT_NAME = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/;
+const ROW_EVENT_SUFFIXES = ['created', 'updated', 'deleted'];
+
+// stream.emit: named events a row change causes. The condition becomes the trigger's WHEN clause, so it may only
+// look at OLD/NEW columns (no subqueries) and `old` is not available on create, `new` not on delete.
+function validateEmit(emit: unknown, spec: Record<string, unknown>, fields: Record<string, FieldSpec>, models: Map<string, ModelSpec>, checkRoom: (room: unknown, at: string, dedupe: boolean) => void, bad: Bad): void {
+  if (!Array.isArray(emit) || !emit.length) { bad('/stream/emit', 'must be a non-empty list', 'Example: [{ "name": "task.completed", "on": "update", "when": "old.status <> \'done\' AND new.status = \'done\'", "room": { "ref": "project" }, "data": ["title"] }]'); return; }
+  const names = new Set<string>();
+  emit.forEach((entry, i) => {
+    const at = `/stream/emit/${i}`;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) { bad(at, 'must be an object', '{ "name": "task.completed", "on": "update", "when": "...", "room": { "ref": "project" }, "data": ["title"] }'); return; }
+    const e = entry as Record<string, unknown>;
+    for (const key of Object.keys(e)) if (!['name', 'on', 'when', 'room', 'data'].includes(key)) bad(`${at}/${key}`, `unknown key "${key}"`, 'Use name, on, when, room and data', didYouMean(key, ['name', 'on', 'when', 'room', 'data']));
+    if (typeof e.name !== 'string' || !EVENT_NAME.test(e.name) || e.name.length > 40) bad(`${at}/name`, 'must look like "task.completed" (lower case words joined by dots, at most 40 characters)', 'Name the thing and what happened: "order.shipped", "task.completed"');
+    else if (ROW_EVENT_SUFFIXES.includes(e.name.split('.').pop() as string) && e.name.split('.')[0] === spec.name) bad(`${at}/name`, `"${e.name}" is already sent for ordinary row changes`, 'Pick a different name; created/updated/deleted events of this model are streamed through "rooms"');
+    else if (names.has(e.name)) bad(`${at}/name`, `duplicate event name "${e.name}"`, 'Each event name once per model');
+    else names.add(e.name);
+    if (!(STREAM_EVENTS as readonly string[]).includes(String(e.on))) bad(`${at}/on`, `must be one of ${STREAM_EVENTS.join(', ')}`, '"on": "update" fires when a row is updated');
+    if (e.room === undefined) bad(`${at}/room`, 'is required', 'Where to send it: { "ref": "project" }, { "self": true }, { "tenant": true } or { "user": "assignee" }');
+    else checkRoom(e.room, `${at}/room`, false);
+    if (e.data !== undefined) {
+      if (!Array.isArray(e.data)) bad(`${at}/data`, 'must be a list of field names', '"data": ["title", "status"]');
+      else e.data.forEach((f, j) => {
+        const field = typeof f === 'string' ? (f === 'id' ? ({ type: 'integer' } as FieldSpec) : fields[f]) : undefined;
+        if (!field) bad(`${at}/data/${j}`, `unknown field ${JSON.stringify(f)}`, `Name a field of this model: id, ${Object.keys(fields).join(', ')}`, typeof f === 'string' ? didYouMean(f, ['id', ...Object.keys(fields)]) : undefined);
+        else if (field.classification === 'sensitive' || spec.classification === 'sensitive') bad(`${at}/data/${j}`, `"${String(f)}" is sensitive`, 'Events go to everyone in the room; leave sensitive fields out');
+      });
+    }
+    if (e.when !== undefined) {
+      if (typeof e.when !== 'string' || !e.when.trim()) { bad(`${at}/when`, 'must be a SQL condition', `Example: "old.status <> 'done' AND new.status = 'done'"`); return; }
+      if (e.on === 'create' && /\bold\s*\./i.test(e.when)) bad(`${at}/when`, '"old" does not exist when a row is created', 'Use "new.<field>" only, or use "on": "update"');
+      if (e.on === 'delete' && /\bnew\s*\./i.test(e.when)) bad(`${at}/when`, '"new" does not exist when a row is deleted', 'Use "old.<field>" only');
+      if (typeof spec.name === 'string' && Object.keys(fields).length) {
+        const result = compileCondition(e.when, spec as unknown as ModelSpec, (n) => models.get(n), [...models.keys()], ['old', 'new']);
+        for (const issue of result.issues) bad(`${at}/when`, issue.detail, issue.hint, issue.suggestion);
+        if (!result.issues.length && result.tables.length) bad(`${at}/when`, 'subqueries are not allowed here', 'Compare old/new columns of this row only; for anything more, use an extension with ctx.emit');
+      }
+    }
   });
 }
 

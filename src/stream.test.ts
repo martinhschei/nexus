@@ -23,7 +23,8 @@ const specs: ModelSpec[] = ([
   { name: 'project', description: 'A project', fields: { title: { type: 'text', description: 'Title' } } },
   { name: 'task', description: 'A task', fields: { project: { ref: 'project', required: true, description: 'Parent' }, title: { type: 'text', description: 'Title' } }, stream: { rooms: [{ ref: 'project' }] } },
   { name: 'note', description: 'A private note', fields: { project: { ref: 'project', required: true, description: 'Parent' }, body: { type: 'text', description: 'Body' } }, access: { read: 'nexus_user_id = $caller' }, stream: { rooms: [{ ref: 'project' }] } },
-  { name: 'alert', description: 'A tenant-wide notice', fields: { text: { type: 'text', description: 'Text' } }, stream: { rooms: [{ tenant: true }] } }
+  { name: 'alert', description: 'A tenant-wide notice', fields: { text: { type: 'text', description: 'Text' } }, stream: { rooms: [{ tenant: true }] } },
+  { name: 'shipment', description: 'A shipment', fields: { status: { type: 'enum', values: ['packing', 'shipped'], default: 'packing', description: 'Status' } }, stream: { rooms: [{ self: true }], events: ['create'], emit: [{ name: 'shipment.shipped', on: 'update', when: "old.status <> 'shipped' AND new.status = 'shipped'", room: { self: true }, data: ['status'] }] } }
 ] as unknown as ModelSpec[]).map(normalize);
 
 const resolveUser = async ({ sub, tenant }: { sub: string; tenant?: string }) => {
@@ -117,6 +118,29 @@ function listen(path: string, headers: Record<string, string>): Promise<Listener
 const auth = async (sub: string, tenant = 'acme') => ({ authorization: `Bearer ${await token(sub, tenant)}` });
 
 describe('live stream', () => {
+  it('delivers named events sent by the system, to the room, with only the declared data', async () => {
+    const shipment = await insert('alice', 'acme', 'shipment', { status: 'packing' });
+    const stream = await listen(`/api/v1/stream?room=shipment:${shipment}`, await auth('alice'));
+    assert.equal(stream.status, 200);
+    const who = await identity(scratch.client, 'web_user', 'acme', 'alice');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SET LOCAL ROLE web_user');
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ role: 'web_user', ...who })]);
+      await client.query('SELECT api.request_context()');
+      await client.query('UPDATE api.shipment SET status = $1 WHERE id = $2', ['shipped', shipment]);
+      await client.query('COMMIT');
+    } finally { client.release(); }
+    const frame = await stream.waitFor((f) => f.event === 'shipment.shipped');
+    assert.equal(frame.data.source, 'system');
+    assert.equal(frame.data.room, `shipment:${shipment}`);
+    assert.deepEqual(frame.data.data, { status: 'shipped' });
+    assert.equal(frame.data.row, undefined);
+    assert.equal(stream.frames.some((f) => f.event === 'shipment.updated'), false, 'only the declared events');
+    stream.close();
+  });
+
   it('pushes a change to a room as the full row', async () => {
     const project = await insert('alice', 'acme', 'project', { title: 'P' });
     const stream = await listen(`/api/v1/stream?room=project:${project}`, await auth('alice'));
