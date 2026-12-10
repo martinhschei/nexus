@@ -85,3 +85,13 @@ test('a ref to "user" passes generated tests incl. cross-tenant rejection, and i
     assert.ok(JSON.stringify(r).includes('global model cannot reference users'));
   } finally { await rm(bad, { recursive: true }); }
 });
+
+test('a model may reference itself (tree) and still passes generated tests', async () => {
+  const category = { name: 'category', description: 'A category tree', tenancy: 'tenant', fields: { name: { type: 'text', description: 'Name', required: true, examples: ['Root'] }, parent: { ref: 'category', description: 'Parent category', onDelete: 'set null' } } };
+  const root = await project([category]);
+  try {
+    assert.ok((await runGenerate(root)).ok);
+    const r = await runCheck(root);
+    assert.ok(r.ok, JSON.stringify(r.problems));
+  } finally { await rm(root, { recursive: true }); }
+});

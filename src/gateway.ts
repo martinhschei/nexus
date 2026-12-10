@@ -323,6 +323,11 @@ export function createGateway(options: GatewayOptions): http.Server {
       return fail(problem('not_found', `Unknown model "${model}"`, suggestion ? `Did you mean "${suggestion}"?` : `Known models: ${known.map((s) => s.name).join(', ') || '(none)'}`, { ...(suggestion ? { suggestion } : {}) }));
     }
     if (!METHODS.includes(method)) return fail(problem('validation_failed', `Method ${method} is not supported`, `Use one of: ${METHODS.join(', ')}`));
+    if (method === 'PATCH' || method === 'DELETE') {
+      const reserved = ['select', 'order', 'limit', 'offset', 'columns'];
+      const filtered = [...new URLSearchParams(search).keys()].some((k) => !reserved.includes(k));
+      if (!filtered) return fail(problem('validation_failed', `${method} /data/${model} has no filter, so it would change every row you can see`, `Add a filter, e.g. ?id=eq.<id> for one row or ?<field>=eq.<value> for several. To really change all rows, use a filter that matches them, e.g. ?id=gt.0`));
+    }
     // Return the written row by default so an agent sees what was stored.
     if ((method === 'POST' || method === 'PATCH') && !headers.prefer) headers.prefer = 'return=representation';
     // fetch refuses a body on GET/HEAD; clients such as Postman may still send one, so it is ignored.

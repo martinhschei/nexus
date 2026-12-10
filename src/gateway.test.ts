@@ -139,3 +139,16 @@ test('failures say what, where and in which context', async () => {
   assert.deepEqual(p.context.expected, ['free', 'pro']);
   assert.equal(p.context.field_spec.type, 'enum');
 });
+
+test('PATCH and DELETE without a filter are rejected before reaching the database', async () => {
+  reply = { status: 200, body: [] };
+  seen.url = undefined;
+  for (const method of ['PATCH', 'DELETE']) {
+    const res = await fetch(`${base}/api/v1/data/customer`, { method, headers: { ...auth(), 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(res.status, 422);
+    assert.match(((await res.json()) as { hint: string }).hint, /filter/);
+  }
+  assert.equal(seen.url, undefined);
+  const ok = await fetch(`${base}/api/v1/data/customer?id=eq.1`, { method: 'PATCH', headers: { ...auth(), 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(ok.status, 200);
+});

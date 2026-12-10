@@ -175,7 +175,8 @@ export async function runModelTests(client: pg.Client, specsRaw: ModelSpec[]): P
           }
           const target = f.ref !== undefined ? specs.get(f.ref) : undefined;
           if (!target || !isTenant(target)) continue;
-          const foreign = parents.get(`${target.name}:tenant-a`);
+          const foreign = target.name === m ? a.id : parents.get(`${target.name}:tenant-a`);
+          if (foreign === undefined) continue;
           const cross = await insertSample(spec, 'tenant-b', { [field]: foreign });
           check(m, `cross-tenant reference via ${field} is rejected`, cross.error !== undefined, `tenant B could reference tenant A's ${target.name} row`);
         }
