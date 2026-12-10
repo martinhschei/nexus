@@ -8,6 +8,7 @@ import { createOutbound, type FetchMock, type OutboundCall, type OutboundOptions
 import { OPERATIONS, type Access, type DbCall, type DbProvider, type DbReply, type DbSession, type DbWrite, type EmittedEvent } from './ext-db.js';
 import type { ModelSpec } from './models/spec.js';
 import { typecheckExtension } from './typecheck.js';
+import { nextRun, parseSchedule } from './schedule.js';
 
 // Extension code, from source to a checked run: bundle (esbuild, SDK baked in) -> inspect in the runner (the modeler
 // never executes user code) -> validate the declaration and the input -> invoke in the runner -> validate the output.
@@ -16,21 +17,29 @@ const SDK = fileURLToPath(new URL('../sdk/index.ts', import.meta.url));
 const SCHEMA = fileURLToPath(new URL('../contract/v1/extension.schema.json', import.meta.url));
 const ROLES = ['web_user', 'integration', 'service'];
 
-export interface Declaration {
-  kind: 'endpoint';
-  route: string;
-  method: string;
-  role: string | string[];
+interface DeclarationBase {
   summary: string;
   description?: string;
-  input?: Record<string, unknown>;
-  output?: Record<string, unknown>;
   timeoutMs?: number;
   access?: Access;
   emits?: string[];
   fetch?: string[];
   secrets?: string[];
 }
+export interface EndpointDeclaration extends DeclarationBase {
+  kind: 'endpoint';
+  route: string;
+  method: string;
+  role: string | string[];
+  input?: Record<string, unknown>;
+  output?: Record<string, unknown>;
+}
+// A job runs on a timer, once per tenant, as that tenant's job identity (role integration).
+export interface JobDeclaration extends DeclarationBase { kind: 'job'; schedule: string }
+export type Declaration = EndpointDeclaration | JobDeclaration;
+export const isEndpoint = (d: Declaration): d is EndpointDeclaration => d.kind === 'endpoint';
+export const isJob = (d: Declaration): d is JobDeclaration => d.kind === 'job';
+export const JOB_ROLE = 'integration';
 export interface LogEntry { message: string; data?: unknown }
 export interface Caller { sub: string; role: string; scope?: string; tenantId?: string }
 
@@ -50,8 +59,15 @@ interface RunnerError { kind: string; message?: string; name?: string; stack?: s
 interface RunnerReply { ok: boolean; declaration?: Declaration; result?: unknown; error?: RunnerError; logs?: LogEntry[]; duration_ms?: number }
 
 const ajv = new Ajv({ allErrors: true, strict: false });
-let declarationValidator: ReturnType<Ajv['compile']> | undefined;
-const getDeclarationValidator = async () => declarationValidator ??= ajv.compile(JSON.parse(await readFile(SCHEMA, 'utf8')));
+const declarationValidators = new Map<string, ReturnType<Ajv['compile']>>();
+const SCHEMA_KINDS = ['endpoint', 'job'];
+async function getDeclarationValidator(kind: string) {
+  if (!declarationValidators.size) {
+    const schema = JSON.parse(await readFile(SCHEMA, 'utf8')) as { definitions: Record<string, object> } & Record<string, unknown>;
+    for (const k of SCHEMA_KINDS) declarationValidators.set(k, ajv.compile({ $ref: `#/definitions/${k}`, definitions: schema.definitions }));
+  }
+  return { validate: declarationValidators.get(kind) as ReturnType<Ajv['compile']>, properties: Object.keys(((JSON.parse(await readFile(SCHEMA, 'utf8')) as { definitions: Record<string, { properties: object }> }).definitions[kind] as { properties: object }).properties) };
+}
 
 // Only the SDK may be imported: no npm packages, no relative files, no Node built-ins.
 const onlySdk: Plugin = {
@@ -165,20 +181,29 @@ function toFieldErrors(errors: ErrorObject[] | null | undefined, candidates: str
       : extra ? (suggestion ? `Unknown property "${extra}"; did you mean "${suggestion}"?` : `Remove "${extra}"${candidates.length ? `; allowed: ${candidates.join(', ')}` : ''}`)
         : e.keyword === 'enum' ? `Use one of: ${((e.params as { allowedValues?: unknown[] }).allowedValues ?? []).join(', ')}`
           : e.keyword === 'type' ? `Use a ${String((e.params as { type?: unknown }).type)}` : undefined;
-    return { field: extra ?? field, rule: e.keyword, message: `${field} ${e.message ?? 'is invalid'}`, expected: e.params, ...(hint ? { hint } : {}) };
+    return { field: extra ?? field, rule: e.keyword, message: `${extra ? `${field}: "${extra}"` : field} ${e.message ?? 'is invalid'}`, expected: e.params, ...(hint ? { hint } : {}) };
   });
 }
 
 export async function validateDeclaration(declaration: Declaration, file: string): Promise<Problem[]> {
-  const validate = await getDeclarationValidator();
+  const kind = (declaration as { kind?: unknown }).kind;
+  if (typeof kind !== 'string' || !SCHEMA_KINDS.includes(kind)) {
+    return [problem('extension_invalid', `kind must be "endpoint" or "job", not ${JSON.stringify(kind)}`, 'Use defineEndpoint({...}) for an HTTP endpoint or defineJob({...}) for a scheduled job', { location: { file, pointer: '/kind' } })];
+  }
+  const { validate, properties } = await getDeclarationValidator(kind);
   const problems: Problem[] = [];
   if (!validate(declaration)) {
-    const allowed = Object.keys((JSON.parse(await readFile(SCHEMA, 'utf8')) as { properties: Record<string, unknown> }).properties);
-    const errors = toFieldErrors(validate.errors, allowed);
-    problems.push(problem('extension_invalid', `The endpoint declaration is invalid: ${errors.map((e) => e.message).join('; ')}`, errors.find((e) => e.hint)?.hint ?? 'See contract/v1/extension.schema.json', { location: { file }, errors }));
+    const errors = toFieldErrors(validate.errors, properties);
+    problems.push(problem('extension_invalid', `The ${kind} declaration is invalid: ${errors.map((e) => e.message).join('; ')}`, errors.find((e) => e.hint)?.hint ?? 'See contract/v1/extension.schema.json', { location: { file }, errors }));
+  }
+  if (isJob(declaration) && typeof declaration.schedule === 'string') {
+    const parsed = parseSchedule(declaration.schedule);
+    let error = parsed.error;
+    if (parsed.schedule) { try { nextRun(parsed.schedule, new Date()); } catch (e) { error = (e as Error).message; } }
+    if (error) problems.push(problem('extension_invalid', `schedule "${declaration.schedule}": ${error}`, "Use an interval ('5m', '2h', '1d') or a UTC cron expression such as '0 3 * * *' (daily at 03:00) or '*/15 * * * *'", { location: { file, pointer: '/schedule' } }));
   }
   for (const key of ['input', 'output'] as const) {
-    const schema = declaration[key];
+    const schema = isEndpoint(declaration) ? declaration[key] : undefined;
     if (!schema) continue;
     try { ajv.compile(schema); } catch (e) {
       problems.push(problem('extension_invalid', `The ${key} schema is not a valid JSON Schema: ${(e as Error).message}`, `Fix the ${key} schema (JSON Schema draft-07)`, { location: { file, pointer: `/${key}` } }));
@@ -226,7 +251,7 @@ export async function prepareExtension(runnerUrl: string, source: string, file: 
       const { frames, line } = sourceFrames(err.stack, bundle, file);
       return { problems: [problem('extension_invalid', `The file failed when loaded: ${err.message ?? ''}`, 'Fix the error at the top level of the file; the handler is not run while inspecting', { location: { file, ...(line ? { line } : {}) }, context: { stack: frames } })] };
     }
-    if (err.kind === 'invalid_declaration') return { problems: [problem('extension_invalid', err.message ?? 'No endpoint declared', 'Default-export the result of defineEndpoint({ route, method, role, summary, handler }) from "@nexus/sdk"', { location: { file } })] };
+    if (err.kind === 'invalid_declaration') return { problems: [problem('extension_invalid', err.message ?? 'No endpoint declared', 'Default-export the result of defineEndpoint({ route, method, role, summary, handler }) or defineJob({ schedule, summary, handler }) from "@nexus/sdk"', { location: { file } })] };
     return { problems: [runtimeFailure(err, bundle, file, [], {}, { role: 'web_user' })] };
   }
   const declaration = inspected.declaration;
@@ -234,8 +259,8 @@ export async function prepareExtension(runnerUrl: string, source: string, file: 
   return declared.length ? { declaration, problems: declared } : { prepared: { bundle, declaration }, declaration, problems: [] };
 }
 
-export const declaredRoles = (d: Declaration): string[] => (Array.isArray(d.role) ? d.role : [d.role]);
-export const extensionPath = (d: Declaration): string => `/api/v1/x${d.route}`;
+export const declaredRoles = (d: Declaration): string[] => (isJob(d) ? [JOB_ROLE] : Array.isArray(d.role) ? d.role : [d.role]);
+export const extensionPath = (d: EndpointDeclaration): string => `/api/v1/x${d.route}`;
 
 const coercingAjv = new Ajv({ allErrors: true, strict: false, coerceTypes: true });
 
@@ -282,10 +307,11 @@ export async function invokeEndpoint(o: InvokeOptions): Promise<InvokeResult> {
   const early = (problems: Problem[]): InvokeResult => ({ ok: false, problems, logs: [], duration_ms: 0 });
   const roles = declaredRoles(declaration);
   if (!roles.includes(caller.role)) {
-    return early([problem('permission_denied', `${declaration.method} ${extensionPath(declaration)} allows ${roles.join(', ')}, not ${caller.role}`, `Call it with a token for one of: ${roles.join(', ')}, or add "${caller.role}" to the declared role list`, { location: { file, pointer: '/role' } })]);
+    const what = isEndpoint(declaration) ? `${declaration.method} ${extensionPath(declaration)}` : `job ${file}`;
+    return early([problem('permission_denied', `${what} allows ${roles.join(', ')}, not ${caller.role}`, isEndpoint(declaration) ? `Call it with a token for one of: ${roles.join(', ')}, or add "${caller.role}" to the declared role list` : 'Jobs always run as the tenant job identity (role integration)', { location: { file, pointer: '/role' } })]);
   }
   let input = o.input;
-  if (declaration.input) {
+  if (isEndpoint(declaration) && declaration.input) {
     input = structuredClone(input);
     const validate = (declaration.method === 'GET' ? coercingAjv : ajv).compile(declaration.input);
     if (!validate(input)) {
@@ -298,7 +324,7 @@ export async function invokeEndpoint(o: InvokeOptions): Promise<InvokeResult> {
   let session: DbSession | undefined;
   if (o.db && hasAccess(declaration)) {
     try {
-      session = await o.db.open(caller, { access: declaration.access ?? {}, ...(declaration.emits ? { emits: declaration.emits } : {}), timeoutMs, source: `extension:${declaration.route}`, ...(o.requestId ? { requestId: o.requestId } : {}), ...(o.dryRun ? { dryRun: true } : {}) });
+      session = await o.db.open(caller, { access: declaration.access ?? {}, ...(declaration.emits ? { emits: declaration.emits } : {}), timeoutMs, source: isEndpoint(declaration) ? `extension:${declaration.route}` : `job:${file.replace(/^extensions\/|\.ts$/g, '')}`, ...(o.requestId ? { requestId: o.requestId } : {}), ...(o.dryRun ? { dryRun: true } : {}) });
     } catch (e) {
       return early([dbOpenFailure(e as { code?: string; message: string }, file, as)]);
     }
@@ -334,7 +360,7 @@ function finishInvoke(reply: RunnerReply, o: InvokeOptions, input: unknown, as: 
   const logs = reply.logs ?? [];
   const duration_ms = reply.duration_ms ?? 0;
   if (!reply.ok) return { ok: false, problems: [runtimeFailure(reply.error ?? { kind: 'runner_error' }, o.bundle, file, logs, input, as)], logs, duration_ms };
-  if (declaration.output) {
+  if (isEndpoint(declaration) && declaration.output) {
     const validate = ajv.compile(declaration.output);
     if (!validate(reply.result)) {
       const errors = toFieldErrors(validate.errors, Object.keys((declaration.output.properties as Record<string, unknown> | undefined) ?? {}));

@@ -7,7 +7,7 @@ import type { Destructive } from './models/diff.js';
 import type { LoadedSpec, ModelSpec } from './models/spec.js';
 import { verifyPlan } from './models/verify.js';
 import { manifestFiles, manifestHash, parseSavedTest, runSavedTests, type EndpointRunner, type SavedTest } from './manifest.js';
-import { declaredRoles, extensionPath, invokeEndpoint, prepareExtension, validateAccess, type Declaration } from './extensions.js';
+import { declaredRoles, extensionPath, invokeEndpoint, isEndpoint, isJob, JOB_ROLE, prepareExtension, validateAccess, type Declaration, type EndpointDeclaration, type JobDeclaration } from './extensions.js';
 import { typecheckExtension } from './typecheck.js';
 import { scratchProvider, type DbProvider } from './ext-db.js';
 
@@ -44,6 +44,10 @@ function approveHosts(e: StoredExtension, accept: string[], problems: Problem[])
 const LOCK: [number, number] = [2147483000, 4];
 
 export interface StoredExtension { name: string; file: string; source: string; bundle: string; declaration: Declaration; approved?: string[] }
+export type StoredEndpoint = StoredExtension & { declaration: EndpointDeclaration };
+export type StoredJob = StoredExtension & { declaration: JobDeclaration };
+export const endpointsOf = (list: StoredExtension[]): StoredEndpoint[] => list.filter((e): e is StoredEndpoint => isEndpoint(e.declaration));
+export const jobsOf = (list: StoredExtension[]): StoredJob[] => list.filter((e): e is StoredJob => isJob(e.declaration));
 
 export async function loadApplied(live: pg.Client): Promise<ModelSpec[]> {
   return (await live.query('SELECT spec FROM core.models ORDER BY name')).rows.map((r) => r.spec as ModelSpec);
@@ -82,7 +86,7 @@ async function mergeExtensions(stored: StoredExtension[], submitted: unknown, ru
   const removedExt = prune ? stored.filter((e) => !submittedNames.has(e.name)).map((e) => e.name) : [];
   const allExt = [...kept, ...incomingExt];
   const seen = new Map<string, string>();
-  for (const e of allExt) {
+  for (const e of endpointsOf(allExt)) {
     const key = `${e.declaration.method} ${e.declaration.route}`;
     const other = seen.get(key);
     if (other) problems.push(problem('extension_invalid', `${e.file} and ${other} both serve ${key}`, 'Give one of them another route or method', { location: { file: e.file, pointer: '/route' } }));
@@ -91,13 +95,23 @@ async function mergeExtensions(stored: StoredExtension[], submitted: unknown, ru
   return { allExt, incomingExt, removedExt };
 }
 
-const extensionEndpoints = (list: StoredExtension[]): Endpoint[] => list.map((e) => ({ method: e.declaration.method, path: extensionPath(e.declaration), roles: declaredRoles(e.declaration), description: e.declaration.summary, ...(e.declaration.access && Object.keys(e.declaration.access).length ? { access: e.declaration.access } : {}), ...(e.declaration.fetch?.length ? { fetch: e.declaration.fetch, fetch_approved: e.declaration.fetch.every((h) => (e.approved ?? []).includes(h)) } : {}), ...(e.declaration.secrets?.length ? { secrets: e.declaration.secrets } : {}) }) as Endpoint);
+const extensionEndpoints = (list: StoredExtension[]): Endpoint[] => list.map((e) => ({
+  method: isJob(e.declaration) ? 'JOB' : e.declaration.method,
+  path: isJob(e.declaration) ? `/jobs/${e.name}` : extensionPath(e.declaration),
+  roles: declaredRoles(e.declaration),
+  description: isJob(e.declaration) ? `${e.declaration.summary} (every tenant, schedule: ${e.declaration.schedule} UTC)` : e.declaration.summary,
+  ...(e.declaration.access && Object.keys(e.declaration.access).length ? { access: e.declaration.access } : {}),
+  ...(e.declaration.fetch?.length ? { fetch: e.declaration.fetch, fetch_approved: e.declaration.fetch.every((h) => (e.approved ?? []).includes(h)) } : {}),
+  ...(e.declaration.secrets?.length ? { secrets: e.declaration.secrets } : {})
+}) as Endpoint);
 
 function endpointRunner(runnerUrl: string | undefined, all: StoredExtension[], db?: DbProvider): EndpointRunner {
   return async (step, caller) => {
-    const ext = all.find((e) => e.declaration.route === step.endpoint && e.declaration.method === step.method);
+    // A job runs from a saved test as a step with endpoint "/jobs/<name>" (method POST), as the tenant's job identity.
+    const job = /^\/jobs\/([a-z][a-z0-9_-]*)$/.exec(step.endpoint ?? '')?.[1];
+    const ext = job ? jobsOf(all).find((e) => e.name === job) : endpointsOf(all).find((e) => e.declaration.route === step.endpoint && e.declaration.method === step.method);
     if (!ext || !runnerUrl) return { found: false, ok: false };
-    const run = await invokeEndpoint({ runnerUrl, file: ext.file, bundle: { code: ext.bundle }, declaration: ext.declaration, input: step.input ?? {}, caller: { sub: 'saved-test', ...caller }, outbound: { mode: 'mock', approved: [], ...(step.fetch_mocks ? { mocks: step.fetch_mocks } : {}), ...(step.secrets ? { testSecrets: step.secrets } : {}) }, ...(db ? { db } : {}) });
+    const run = await invokeEndpoint({ runnerUrl, file: ext.file, bundle: { code: ext.bundle }, declaration: ext.declaration, input: step.input ?? {}, caller: { sub: 'saved-test', ...caller, ...(job ? { role: JOB_ROLE } : {}) }, outbound: { mode: 'mock', approved: [], ...(step.fetch_mocks ? { mocks: step.fetch_mocks } : {}), ...(step.secrets ? { testSecrets: step.secrets } : {}) }, ...(db ? { db } : {}) });
     return { found: true, ok: run.ok, result: run.result, ...(run.problems[0] ? { problem: run.problems[0] } : {}) };
   };
 }
@@ -240,7 +254,7 @@ export async function applyModels(live: pg.Client, submitted: unknown, actor: st
           await live.query(
             `INSERT INTO core.extensions (name, route, method, source, bundle, declaration, approved_fetch) VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (name) DO UPDATE SET route = EXCLUDED.route, method = EXCLUDED.method, source = EXCLUDED.source, bundle = EXCLUDED.bundle, declaration = EXCLUDED.declaration, approved_fetch = EXCLUDED.approved_fetch, updated_at = now()`,
-            [e.name, e.declaration.route, e.declaration.method, e.source, e.bundle, JSON.stringify(e.declaration), e.approved ?? []]);
+            [e.name, isEndpoint(e.declaration) ? e.declaration.route : null, isEndpoint(e.declaration) ? e.declaration.method : null, e.source, e.bundle, JSON.stringify(e.declaration), e.approved ?? []]);
         }
         await live.query('COMMIT');
       } catch (error) {

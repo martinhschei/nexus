@@ -2,20 +2,10 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://nexus.dev/contract/v1/extension.schema.json",
   "title": "Nexus extension declaration (contract v1)",
-  "description": "What Nexus extracts from an extensions/<name>.ts file at check time: the default export without its handler. Code is written with @nexus/sdk (defineEndpoint); this schema is what Nexus validates and what feeds OpenAPI, the guide and the typed client.",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["kind", "route", "method", "role", "summary"],
-  "properties": {
-    "kind": { "const": "endpoint" },
-    "route": { "type": "string", "pattern": "^/[a-z][a-z0-9-]*(/[a-z][a-z0-9-]*)*$", "description": "Mounted at /api/v1/x<route>." },
-    "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
-    "role": { "oneOf": [{ "$ref": "#/definitions/role" }, { "type": "array", "items": { "$ref": "#/definitions/role" }, "minItems": 1, "uniqueItems": true }] },
-    "summary": { "type": "string", "minLength": 1, "maxLength": 120 },
-    "description": { "type": "string" },
-    "input": { "type": "object", "description": "JSON Schema for the query (GET) or body (others); validated before the handler runs." },
-    "output": { "type": "object", "description": "JSON Schema of the response." },
-    "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 10000, "default": 2000 },
+  "description": "What Nexus extracts from an extensions/<name>.ts file at check time: the default export without its handler. Code is written with @nexus/sdk (defineEndpoint or defineJob); this schema is what Nexus validates and what feeds OpenAPI, the guide and the typed client. kind 'endpoint' serves a route; kind 'job' runs on a schedule, once per tenant.",
+  "oneOf": [{ "$ref": "#/definitions/endpoint" }, { "$ref": "#/definitions/job" }],
+  "definitions": {
+    "role": { "enum": ["web_user", "integration", "service"] },
     "access": {
       "type": "object",
       "description": "The models and operations the handler may use through ctx.db, as the caller. Deny by default: no access means no ctx.db. Enforced by Nexus on every call and shown in the plan for review.",
@@ -38,9 +28,42 @@
       "description": "Names of the tenant secrets ctx.secret may read (deny by default).",
       "items": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,39}$" },
       "uniqueItems": true
+    },
+    "endpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "route", "method", "role", "summary"],
+      "properties": {
+        "kind": { "const": "endpoint" },
+        "route": { "type": "string", "pattern": "^/[a-z][a-z0-9-]*(/[a-z][a-z0-9-]*)*$", "description": "Mounted at /api/v1/x<route>." },
+        "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
+        "role": { "oneOf": [{ "$ref": "#/definitions/role" }, { "type": "array", "items": { "$ref": "#/definitions/role" }, "minItems": 1, "uniqueItems": true }] },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string" },
+        "input": { "type": "object", "description": "JSON Schema for the query (GET) or body (others); validated before the handler runs." },
+        "output": { "type": "object", "description": "JSON Schema of the response." },
+        "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 10000, "default": 2000 },
+        "access": { "$ref": "#/definitions/access" },
+        "emits": { "$ref": "#/definitions/emits" },
+        "fetch": { "$ref": "#/definitions/fetch" },
+        "secrets": { "$ref": "#/definitions/secrets" }
+      }
+    },
+    "job": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "schedule", "summary"],
+      "properties": {
+        "kind": { "const": "job" },
+        "schedule": { "type": "string", "minLength": 2, "maxLength": 100, "description": "UTC. A 5-field cron expression ('0 3 * * *') or an interval ('5m', '2h', '1d'; minimum 1m)." },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string" },
+        "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 10000, "default": 2000 },
+        "access": { "$ref": "#/definitions/access" },
+        "emits": { "$ref": "#/definitions/emits" },
+        "fetch": { "$ref": "#/definitions/fetch" },
+        "secrets": { "$ref": "#/definitions/secrets" }
+      }
     }
-  },
-  "definitions": {
-    "role": { "enum": ["web_user", "integration", "service"] }
   }
 }

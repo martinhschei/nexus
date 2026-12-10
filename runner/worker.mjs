@@ -95,8 +95,8 @@ try {
 }
 
 const endpoint = mod.default;
-if (!endpoint || typeof endpoint !== 'object' || endpoint.kind !== 'endpoint' || typeof endpoint.handler !== 'function') {
-  done({ ok: false, error: { kind: 'invalid_declaration', message: 'The file must default-export the result of defineEndpoint({ ... handler })' } });
+if (!endpoint || typeof endpoint !== 'object' || !['endpoint', 'job'].includes(endpoint.kind) || typeof endpoint.handler !== 'function') {
+  done({ ok: false, error: { kind: 'invalid_declaration', message: 'The file must default-export the result of defineEndpoint({ ... handler }) or defineJob({ ... handler })' } });
   process.exit(0);
 }
 

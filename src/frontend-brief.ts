@@ -1,7 +1,7 @@
 import { isTenant } from './models/compile.js';
 import { USER_REF, normalize, type FieldSpec, type ModelSpec } from './models/spec.js';
 import { exampleInput, exampleValue, requiredFields, describeRooms, describeEmits } from './agent-surface.js';
-import type { Declaration } from './extensions.js';
+import { isEndpoint, type Declaration } from './extensions.js';
 
 const tsType = (f: FieldSpec): string => {
   if (f.ref === USER_REF) return 'string';
@@ -37,7 +37,8 @@ const who = (spec: ModelSpec): string[] => {
 };
 
 // One document for an agent that builds a UI: everything about the running service in the order a frontend needs it.
-export function buildFrontendBrief(specsRaw: ModelSpec[], baseUrl: string, development: boolean, exts: Declaration[] = []): string {
+export function buildFrontendBrief(specsRaw: ModelSpec[], baseUrl: string, development: boolean, allExts: Declaration[] = []): string {
+  const exts = allExts.filter(isEndpoint);
   const specs = specsRaw.map(normalize);
   const out: string[] = [
     '# Frontend brief', '',

@@ -1,5 +1,5 @@
 // @nexus/sdk, contract v1 for custom logic. Extensions are TypeScript files in `extensions/` of the manifest.
-// Each file default-exports one endpoint made with defineEndpoint.
+// Each file default-exports one endpoint made with defineEndpoint, or one scheduled job made with defineJob.
 // Nexus owns identity, tenancy, grants, transactions, schema, audit and limits; code only receives the
 // capabilities on `ctx`. Nothing here gives raw SQL, DDL, or access outside the caller's tenant.
 
@@ -88,8 +88,26 @@ export interface EndpointDeclaration<I = Json, O = Json> {
   handler(ctx: Capabilities, input: I): Promise<O> | O;
 }
 
-export type Extension = EndpointDeclaration<any, any>;
+/** Runs on a timer, once per tenant, with no user present. It acts as that tenant's job identity (role `integration`, `ctx.caller.tenantId` is the tenant), so tenancy and grants apply as for any caller. Declare `access`, `emits`, `fetch` and `secrets` like an endpoint. */
+export interface JobDeclaration {
+  kind: 'job';
+  summary: string;
+  description?: string;
+  /** UTC. Either a 5-field cron expression ('0 3 * * *' = daily 03:00) or an interval: '5m', '2h', '1d' (minimum 1m). Missed runs are not caught up. */
+  schedule: string;
+  /** Default 2000, maximum 10000. */
+  timeoutMs?: number;
+  access?: Access;
+  emits?: string[];
+  fetch?: string[];
+  secrets?: string[];
+  /** Returns a small JSON summary (kept in the run history, at most 1 MiB). A failed run is retried up to 3 times with backoff, so make it safe to repeat. */
+  handler(ctx: Capabilities): Promise<Json | void> | Json | void;
+}
+
+export type Extension = EndpointDeclaration<any, any> | JobDeclaration;
 
 export const defineEndpoint = <I = Json, O = Json>(declaration: Omit<EndpointDeclaration<I, O>, 'kind'>): EndpointDeclaration<I, O> => ({ kind: 'endpoint', ...declaration });
+export const defineJob = (declaration: Omit<JobDeclaration, 'kind'>): JobDeclaration => ({ kind: 'job', ...declaration });
 
-// Planned, not in v1: defineHook (before/after writes), ctx.emit, ctx.fetch, ctx.secret, jobs and subscribers.
+// Planned, not in v1: defineHook (before/after writes) and code that reacts to events.

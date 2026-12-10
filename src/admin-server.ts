@@ -9,6 +9,7 @@ import { scratchProvider } from './ext-db.js';
 import { createAll } from './models/plan.js';
 import { withScratch } from './scratch.js';
 import { tryExtension } from './extensions.js';
+import { listJobs } from './jobs.js';
 import { deleteSecret, listSecrets, MAX_SECRET_BYTES, secretsKey, setSecret, validSecretName } from './secrets.js';
 import type pg from 'pg';
 
@@ -61,9 +62,9 @@ export function createAdminServer(options: AdminServerOptions): http.Server {
       const path = reqUrl.pathname.replace(/\/+$/, '');
       if (path === '/health') return send(res, 200, { status: 'ok' });
       const action = /^\/api\/v1\/admin\/([a-z-]+)$/.exec(path)?.[1];
-      const allowed = (action === 'secrets' && ['GET', 'POST', 'DELETE'].includes(req.method ?? '')) || (action === 'manifest' && req.method === 'GET') || ([...ACTIONS, 'try-extension'].includes(action ?? '') && req.method === 'POST');
+      const allowed = (action === 'secrets' && ['GET', 'POST', 'DELETE'].includes(req.method ?? '')) || ((action === 'manifest' || action === 'jobs') && req.method === 'GET') || ([...ACTIONS, 'try-extension'].includes(action ?? '') && req.method === 'POST');
       if (!action || !allowed) {
-        return fail(res, problem('not_found', `No endpoint ${req.method} ${path}`, 'Use POST /api/v1/admin/plan, /check, /apply or /try-extension, or GET /api/v1/admin/manifest'));
+        return fail(res, problem('not_found', `No endpoint ${req.method} ${path}`, 'Use POST /api/v1/admin/plan, /check, /apply or /try-extension, or GET /api/v1/admin/manifest or /jobs'));
       }
       const header = req.headers.authorization ?? '';
       const claims = header.startsWith('Bearer ') ? verifyJwt(header.slice(7), options.jwtSecret) : undefined;
@@ -71,6 +72,10 @@ export function createAdminServer(options: AdminServerOptions): http.Server {
       if (claims.role !== 'admin') return fail(res, problem('permission_denied', 'This endpoint needs an admin token', 'Use a token with role "admin"'));
 
       if (action === 'secrets') return await secrets(req, res, reqUrl);
+      if (action === 'jobs') {
+        const q = reqUrl.searchParams;
+        return send(res, 200, await options.withLive((live) => listJobs(live, { ...(q.get('job') ? { job: q.get('job') as string } : {}), ...(q.get('scope') ? { scope: q.get('scope') as string } : {}), ...(q.get('status') ? { status: q.get('status') as string } : {}), ...(q.get('limit') ? { limit: Number(q.get('limit')) || 20 } : {}) })));
+      }
       if (action === 'manifest') return send(res, 200, await options.withLive((live) => exportManifest(live)));
       const chunks: Buffer[] = [];
       let size = 0;

@@ -19,7 +19,8 @@ import { recordRead, type ReadEvent } from './audit.js';
 import { readSecret, secretsKey } from './secrets.js';
  import { pooledProvider, type DbProvider } from './ext-db.js';
 import pg from 'pg';
-import type { StoredExtension } from './admin.js';
+import { endpointsOf, type StoredExtension } from './admin.js';
+import { createJobScheduler } from './jobs.js';
 import type { StreamHub } from './stream.js';
 import { createStreamHub, predictEvents } from './stream.js';
 
@@ -266,7 +267,7 @@ export function createGateway(options: GatewayOptions): http.Server {
     const ext = /^\/api\/v1\/x(\/.*)$/.exec(path);
     if (ext) {
       const role = (user as NexusUser).role;
-      const all = await extensions();
+      const all = endpointsOf(await extensions());
       const found = all.find((e) => e.declaration.route === ext[1] && e.declaration.method === req.method);
       if (!found) {
         const sameRoute = all.filter((e) => e.declaration.route === ext[1]).map((e) => e.declaration.method);
@@ -415,6 +416,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const pruneStream = (): void => { extensionPool.query('SELECT events.prune($1::interval)', [process.env.STREAM_RETENTION ?? '24 hours']).catch((e) => console.error('stream prune failed', e)); };
   pruneStream();
   setInterval(pruneStream, 3600 * 1000).unref();
+  const loadStored = (): Promise<StoredExtension[]> => withClient(connectionConfig('platform', env.PLATFORM_DB_PASSWORD as string), async (client) =>
+    (await client.query('SELECT name, bundle, declaration, approved_fetch FROM core.extensions ORDER BY name')).rows.map((r) => ({ name: r.name as string, file: `extensions/${r.name as string}.ts`, source: '', bundle: r.bundle as string, declaration: r.declaration, approved: r.approved_fetch })) as StoredExtension[]);
+  const extensionDb = pooledProvider(extensionPool, loadModelSpecs);
+  const secretReader = (tenantId: string, name: string) => readSecret(extensionPool, secretsKey(env), tenantId, name);
+  // Scheduled jobs run here, next to the pooled caller-scoped database access, the runner and the secrets reader.
+  if ((env.JOBS_ENABLED ?? 'true') !== 'false') createJobScheduler({ pool: extensionPool, loadExtensions: loadStored, runnerUrl: env.RUNNER_URL ?? 'http://runner:8082', extensionDb, readSecret: secretReader }).start();
   const server = createGateway({
     postgrestUrl: env.POSTGREST_URL ?? 'http://postgrest:3000',
     jwtSecret: env.JWT_SECRET as string,
@@ -422,13 +429,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     resolveUser: createUserResolver((sql, params) => withClient(connectionConfig('platform', env.PLATFORM_DB_PASSWORD as string), async (client) => (await client.query(sql, params as unknown[])).rows)),
     modelerUrl: env.MODELER_URL ?? 'http://modeler:8081',
     runnerUrl: env.RUNNER_URL ?? 'http://runner:8082',
-    extensionDb: pooledProvider(extensionPool, loadModelSpecs),
-    readSecret: (tenantId, name) => readSecret(extensionPool, secretsKey(env), tenantId, name),
+    extensionDb,
+    readSecret: secretReader,
     stream,
     publishEvent: async (e) => Number((await extensionPool.query('SELECT events.publish_api($1, $2, $3, $4::jsonb) AS id', [e.tenant, e.room, e.type, JSON.stringify(e.data)])).rows[0].id),
     recordRead: (event) => recordRead(extensionPool, event),
-    loadExtensions: () => withClient(connectionConfig('platform', env.PLATFORM_DB_PASSWORD as string), async (client) =>
-      (await client.query('SELECT name, bundle, declaration, approved_fetch FROM core.extensions ORDER BY name')).rows.map((r) => ({ name: r.name as string, file: `extensions/${r.name as string}.ts`, source: '', bundle: r.bundle as string, declaration: r.declaration, approved: r.approved_fetch })) as StoredExtension[]),
+    loadExtensions: loadStored,
     development,
     loadSpecs: () => withClient(connectionConfig('platform', env.PLATFORM_DB_PASSWORD as string), async (client) =>
       (await client.query('SELECT spec FROM core.models ORDER BY name')).rows.map((r) => r.spec as ModelSpec))

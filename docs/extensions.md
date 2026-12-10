@@ -74,9 +74,13 @@ The runner is a separate container: Node, hardened, non-root, read-only filesyst
 
 Extensions deploy with the manifest: `apply` checks, then stores the code with a content hash next to the models, atomically. Rolling back means pushing the previous manifest. Contract changes inside v1 are additive only.
 
+## Scheduled jobs
+
+`defineJob({ summary, schedule, access, handler })` is a second extension kind: no route, role or input. `schedule` is a 5-field UTC cron or an interval (`5m`, `2h`, `1d`, min 1 m). The scheduler runs inside the gateway (it owns the pooled database path, the runner client and secrets), once per tenant as role `integration` with the tenant's "Nexus jobs" user as creator. A run claims its slot with one atomic update of `core.job_state.next_run`, so several gateways never double-run; runs never overlap per tenant, missed runs are skipped, failures retry 3 times (5 s, 15 s, 45 s). History (30 days) is in `core.job_runs` and `GET /api/v1/admin/jobs`. Saved tests run a job with the step `{"method":"POST","endpoint":"/jobs/<name>"}`. `JOBS_ENABLED=false` turns the scheduler off on an instance.
+
 ## Planned, not in v1
 
 - Protected models (writes only through extensions), `nexus types` (typed `ctx.db`), `seed` data for `try`, the audit trail of every write.
-- Hooks before and after writes, `ctx.emit` and events (need the outbox), scheduled jobs.
+- Hooks before and after writes, code that reacts to events.
 - (Done) `ctx.fetch` to declared hosts and `ctx.secret`: hosts are declared in the extension (`fetch: [...]`) and approved by a human on apply (`accept: ["fetch:<host>"]`); the host makes the call, https only, no private addresses, max 5 calls/request. Secrets are per tenant, set through `POST /api/v1/admin/secrets`, encrypted in the application (AES-256-GCM, key from `SECRETS_KEY`, default derived from `JWT_SECRET`), never exported. `try` and saved tests use `fetch_mocks` and never reach the network.
 - npm dependencies from an allowlist.

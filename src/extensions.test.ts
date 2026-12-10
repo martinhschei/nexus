@@ -36,7 +36,7 @@ describe('try for extensions', () => {
     assert.equal(r.ok, true, JSON.stringify(r.problems));
     assert.deepEqual(r.result, { greeting: 'Hello Ann from sandbox' });
     assert.deepEqual(r.as, { role: 'web_user', scope: 'sandbox' });
-    assert.equal(r.declaration?.route, '/hello');
+    assert.equal(r.declaration && 'route' in r.declaration ? r.declaration.route : undefined, '/hello');
   });
 
   it('reports a syntax error with its line', async () => {
