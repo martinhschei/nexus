@@ -37,6 +37,22 @@ interface Sub {
 }
 
 export interface Opened { problem?: Problem; takeover?: (res: http.ServerResponse) => void }
+
+// The events a write would emit, computed from the rows it returned. Used by `try`, which rolls back, so nothing is in the outbox.
+export function predictEvents(spec: ModelSpec, method: string, rows: unknown): Array<{ room: string; type: string }> {
+  const op = method === 'POST' ? 'create' : method === 'PATCH' ? 'update' : method === 'DELETE' ? 'delete' : undefined;
+  const stream = spec.stream;
+  if (!stream || !op || !Array.isArray(rows) || !(stream.events ?? ['create', 'update', 'delete']).includes(op)) return [];
+  const type = `${spec.name}.${op}d`;
+  const out: Array<{ room: string; type: string }> = [];
+  for (const row of rows as Array<Record<string, unknown>>) {
+    for (const r of stream.rooms) {
+      const room = 'ref' in r ? `${spec.fields[r.ref]?.ref}:${row[r.ref]}` : 'self' in r ? `${spec.name}:${row.id}` : 'tenant' in r ? 'tenant' : `user:${row[r.user]}`;
+      if (!room.endsWith(':null') && !room.endsWith(':undefined')) out.push({ room, type });
+    }
+  }
+  return out;
+}
 export interface Ticket { user: NexusUser; exp: number; rooms: string[] }
 
 const ROOM = /^(tenant|user:[0-9a-f-]{36}|[a-z][a-z0-9_]*:[0-9]{1,18})$/;

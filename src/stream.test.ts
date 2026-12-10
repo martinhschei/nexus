@@ -8,6 +8,7 @@ import { createAll } from './models/plan.js';
 import { normalize, type ModelSpec } from './models/spec.js';
 import { identity } from './models/tests.js';
 import { createGateway } from './gateway.js';
+import { signJwt } from './token.js';
 import { createStreamHub, type StreamHub } from './stream.js';
 
 // Real HTTP against the gateway with a real hub: join checks, per-subscriber payloads, replay and tickets.
@@ -16,6 +17,7 @@ let pool: pg.Pool;
 let hub: StreamHub;
 let server: http.Server;
 let base = '';
+let dbConfig: pg.ClientConfig;
 
 const specs: ModelSpec[] = ([
   { name: 'project', description: 'A project', fields: { title: { type: 'text', description: 'Title' } } },
@@ -34,6 +36,7 @@ before(async () => {
   await scratch.client.query(createAll(specs).join('\n'));
   const cp = (scratch.client as unknown as { connectionParameters: pg.ClientConfig }).connectionParameters;
   const config = { host: cp.host, port: cp.port, user: cp.user, password: cp.password, database: cp.database };
+  dbConfig = config;
   pool = new pg.Pool({ ...config, max: 10 });
   hub = createStreamHub({ pool, listen: async () => { const c = new pg.Client(config); await c.connect(); return c; }, loadSpecs: async () => specs, tickMs: 50 });
   await hub.start();
@@ -177,6 +180,37 @@ describe('live stream', () => {
     await again.waitFor((f) => f.data?.row?.title === 'three');
     assert.deepEqual(again.frames.map((f) => f.data.row.title), ['two', 'three']);
     again.close();
+  });
+
+  it('tells a subscriber when a room is no longer readable, then closes', async () => {
+    const project = await insert('alice', 'acme', 'project', { title: 'Going away' });
+    const stream = await listen(`/api/v1/stream?room=project:${project}`, await auth('alice'));
+    await scratch.client.query('DELETE FROM app.project WHERE id = $1', [project]);
+    const left = await stream.waitFor((f) => f.event === 'left');
+    assert.equal(left.data.room, `project:${project}`);
+    await stream.waitFor((f) => f.event === 'closed');
+    stream.close();
+  });
+
+  it('closes with auth_expired when the token runs out', async () => {
+    const short = signJwt({ sub: 'alice', role: 'web_user', scope_identifier: 'acme' }, 'x'.repeat(40), 1);
+    const stream = await listen('/api/v1/stream?room=tenant', { authorization: `Bearer ${short}` });
+    assert.equal(stream.status, 200);
+    await stream.waitFor((f) => f.event === 'auth_expired', 4000);
+    stream.close();
+  });
+
+  it('limits open streams per user', async () => {
+    const small = createStreamHub({ pool, listen: async () => { const c = new pg.Client(dbConfig); await c.connect(); return c; }, loadSpecs: async () => specs, maxPerUser: 2, tickMs: 50 });
+    const gw = createGateway({ postgrestUrl: 'http://127.0.0.1:1', jwtSecret: 'x'.repeat(40), development: true, loadSpecs: async () => specs, resolveUser, stream: small });
+    await new Promise<void>((resolve) => gw.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${(gw.address() as AddressInfo).port}/api/v1/stream?room=tenant`;
+    const headers = await auth('limited');
+    const open: http.ClientRequest[] = [];
+    const status = (): Promise<number> => new Promise((resolve) => { const r = http.get(url, { headers }, (res) => { resolve(res.statusCode ?? 0); if (res.statusCode === 200) open.push(r); else res.resume(); }); r.on('error', () => undefined); });
+    try {
+      assert.deepEqual([await status(), await status(), await status()], [200, 200, 429]);
+    } finally { open.forEach((r) => r.destroy()); gw.closeAllConnections(); gw.close(); }
   });
 
   it('a ticket opens a stream once, without a header', async () => {

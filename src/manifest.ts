@@ -6,7 +6,7 @@ import type pg from 'pg';
 import { problem, type Problem } from './problem.js';
 import { translatePgError } from './translate.js';
 import { loadSpecs, canonical, type LoadedSpec, type ModelSpec } from './models/spec.js';
-import { attempt, identity, type Role } from './models/tests.js';
+import { attempt, identity, outboxMark, outboxSince, type Role } from './models/tests.js';
 import { qi } from './models/compile.js';
 
 // A Nexus manifest is a directory (or a map of path -> content) that together with the Nexus framework is a
@@ -18,7 +18,7 @@ export const MANIFEST_FILE = 'nexus.manifest.json';
 const ROLES: Role[] = ['web_user', 'integration', 'service'];
 
 export interface ManifestMeta { name: string; contract: number; framework?: string }
-export interface SavedStep { method: string; model?: string; endpoint?: string; input?: unknown; query?: string; body?: Record<string, unknown>; as?: { role?: string; scope?: string; user?: string }; save?: string; expect?: { ok?: boolean; code?: string; field?: string; rows?: number; body?: unknown } }
+export interface SavedStep { method: string; model?: string; endpoint?: string; input?: unknown; query?: string; body?: Record<string, unknown>; as?: { role?: string; scope?: string; user?: string }; save?: string; expect?: { ok?: boolean; code?: string; field?: string; rows?: number; body?: unknown; events?: Array<{ room: string; type: string }> } }
 export interface SavedTest { name: string; description?: string; as?: { role?: string; scope?: string; user?: string }; steps: SavedStep[] }
 export interface Manifest { meta: ManifestMeta; models: LoadedSpec[]; tests: SavedTest[]; extensions: Record<string, string>; problems: Problem[] }
 
@@ -171,6 +171,7 @@ export async function runSavedTests(client: pg.Client, specs: ModelSpec[], tests
             : step.method === 'DELETE' ? `DELETE FROM ${view}${f.where}`
               : `UPDATE ${view} SET ${cols.map((c, n) => `${qi(c)} = $${offset + n + 1}`).join(', ')}${f.where}`;
         const params = step.method === 'POST' ? vals : step.method === 'GET' || step.method === 'DELETE' ? f.params : [...f.params, ...vals];
+        const mark = step.expect?.events ? await outboxMark(client) : 0;
         const result = await attempt(client, role, scope, sql, params, step.as?.user ?? test.as?.user);
         const expect = step.expect ?? {};
         actual = result.error ? { ok: false, ...(() => { const q = translatePgError(result.error, specs, step.model); return { code: q.code, errors: q.errors?.map((e) => e.field) }; })() } : { ok: true, rows: result.rowCount };
@@ -189,6 +190,13 @@ export async function runSavedTests(client: pg.Client, specs: ModelSpec[], tests
           fail(`expected ${expect.rows} row(s) but got ${result.rowCount}`, `The step ran as ${role}${scope ? ` in tenant "${scope}"` : ''}; rows of other tenants are invisible. Set "as": {"scope": "..."} on the step to act as another tenant, or update the expectation if the new behaviour is intended`); break;
         }
         if (step.save && !result.error) saved.set(step.save, (result.rows[0] ?? {}) as Record<string, unknown>);
+        if (!result.error && expect.events) {
+          const emitted = (await outboxSince(client, mark)).map((e) => ({ room: e.room, type: e.type }));
+          const want = expect.events.map((e) => ({ room: e.room.replace(/\$([a-z_][a-z0-9_]*)/g, (w, n: string) => String(saved.get(n)?.id ?? w)), type: e.type }));
+          const missing = want.filter((w) => !emitted.some((e) => e.room === w.room && e.type === w.type));
+          const extra = emitted.filter((e) => !want.some((w) => w.room === e.room && w.type === e.type));
+          if (missing.length || extra.length) { actual = { events: emitted }; fail(`stream events differ: missing ${JSON.stringify(missing)}, unexpected ${JSON.stringify(extra)}`, 'List every room the write reaches as {room, type} (type is <model>.created|updated|deleted); "events": [] expects none. Events need a "stream" setting on the model'); break; }
+        }
         out.passed++;
       }
     } finally {

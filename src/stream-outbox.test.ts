@@ -4,7 +4,9 @@ import { createScratch, type Scratch } from './scratch.js';
 import { createAll } from './models/plan.js';
 import { diffModel } from './models/diff.js';
 import { normalize, validateSpec, type ModelSpec } from './models/spec.js';
-import { attempt, identity } from './models/tests.js';
+import { attempt, identity, runModelTests } from './models/tests.js';
+import { runSavedTests, type SavedTest } from './manifest.js';
+import { predictEvents } from './stream.js';
 
 // The stream trigger writes one outbox row per room in the same transaction; a rollback leaves nothing.
 let scratch: Scratch;
@@ -70,6 +72,31 @@ describe('stream outbox', () => {
     const r = await attempt(scratch.client, 'web_user', 'acme', 'SELECT * FROM events.outbox');
     await scratch.client.query('ROLLBACK');
     assert.ok(r.error);
+  });
+});
+
+describe('stream tests and try', () => {
+  it('generated tests cover streamed models', async () => {
+    const r = await runModelTests(scratch.client, specs);
+    assert.deepEqual(r.problems.map((p) => p.detail), []);
+  });
+
+  it('saved tests can expect events, and report differences', async () => {
+    const tests = [{ name: 'events', as: { role: 'web_user', scope: 'acme' }, steps: [
+      { method: 'POST', model: 'project', body: { title: 'P' }, save: 'p', expect: { events: [{ room: 'tenant', type: 'project.created' }, { room: 'project:$p', type: 'project.created' }] } }
+    ] }, { name: 'wrong', as: { role: 'web_user', scope: 'acme' }, steps: [
+      { method: 'POST', model: 'project', body: { title: 'P' }, expect: { events: [{ room: 'tenant', type: 'project.created' }] } }
+    ] }] as unknown as SavedTest[];
+    const r = await runSavedTests(scratch.client, specs, tests);
+    assert.equal(r.problems.length, 1, JSON.stringify(r.problems.map((p) => p.detail)));
+    assert.match(r.problems[0]!.detail, /wrong.*stream events differ/s);
+  });
+
+  it('predicts the events of a write from the returned rows', () => {
+    const task = specs.find((s) => s.name === 'task') as ModelSpec;
+    assert.deepEqual(predictEvents(task, 'POST', [{ id: 5, project: 7, assignee: 'u1' }]), [{ room: 'project:7', type: 'task.created' }, { room: 'user:u1', type: 'task.created' }]);
+    assert.deepEqual(predictEvents(task, 'GET', [{ id: 5, project: 7 }]), []);
+    assert.deepEqual(predictEvents(specs.find((s) => s.name === 'price') as ModelSpec, 'POST', [{ id: 1 }]), []);
   });
 });
 

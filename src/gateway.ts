@@ -6,6 +6,7 @@ import { checkSecrets } from './config.js';
 import { connectionConfig, withClient } from './db.js';
 import { CATALOG, didYouMean, problem, type Problem, type ProblemCode } from './problem.js';
 import type { ModelSpec } from './models/spec.js';
+import { normalize } from './models/spec.js';
 import { endpointsFor } from './models/plan.js';
 import { buildClient, buildGuide, buildOpenApi } from './agent-surface.js';
 import { buildFrontendBrief } from './frontend-brief.js';
@@ -19,7 +20,7 @@ import { pooledProvider, type DbProvider } from './ext-db.js';
 import pg from 'pg';
 import type { StoredExtension } from './admin.js';
 import type { StreamHub } from './stream.js';
-import { createStreamHub } from './stream.js';
+import { createStreamHub, predictEvents } from './stream.js';
 
 // The public face of Nexus. Authenticates (dev tokens for now), forwards data requests to PostgREST, and turns
 // every error into problem+json so an agent always gets a hint. PostgREST is never reachable directly.
@@ -195,12 +196,15 @@ export function createGateway(options: GatewayOptions): http.Server {
       if (typeof input.model !== 'string') return fail(problem('validation_failed', 'Missing "model"', 'Send {"method":"POST","model":"customer","body":{...}}', { location: { pointer: '/model' } }));
       const query = typeof input.query === 'string' ? input.query.replace(/^\?/, '') : '';
       const sent = input.body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(input.body));
-      const reply = await dataCall(method, input.model, query ? `?${query}` : '', sent, { authorization: asInternal(user as NexusUser, req), ...(sent.length ? { 'content-type': 'application/json' } : {}), prefer: 'tx=rollback' + (method === 'POST' || method === 'PATCH' ? ',return=representation' : '') }, user);
+      const reply = await dataCall(method, input.model, query ? `?${query}` : '', sent, { authorization: asInternal(user as NexusUser, req), ...(sent.length ? { 'content-type': 'application/json' } : {}), prefer: 'tx=rollback' + (method === 'POST' || method === 'PATCH' || method === 'DELETE' ? ',return=representation' : '') }, user);
       const ok = reply.status < 400;
       const parsed = typeof reply.body === 'string' ? safeParse(reply.body) : reply.body;
+      const modelSpec = (await specs()).find((s) => s.name === input.model);
+      const events = ok && modelSpec ? predictEvents(normalize(modelSpec), method, parsed) : [];
       return json(200, {
         rolled_back: true, would_succeed: ok, status: reply.status,
         ...(ok ? { result: parsed } : { problem: parsed }),
+        ...(events.length ? { events, events_note: 'Live-stream events this request would emit (room and type), computed from the affected rows' } : {}),
         note: ok ? 'Nothing was stored. Send the same request to /api/v1/data/' + input.model + ' to do it for real.' : 'Nothing was stored. Fix the problem (see hint/errors) and try again.'
       });
     }

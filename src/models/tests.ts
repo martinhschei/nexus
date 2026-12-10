@@ -78,6 +78,18 @@ function uniqueSample(f: FieldSpec, value: unknown): unknown {
   return value;
 }
 
+export interface EmittedEvent { room: string; type: string; model: string; row_id: number; tenant_id: string | null }
+const PAST: Record<string, string> = { create: 'created', update: 'updated', delete: 'deleted' };
+
+// Stream events written to the outbox after `afterId` in the current transaction (readable by the modeler role).
+export async function outboxMark(client: pg.Client): Promise<number> {
+  return Number((await client.query('SELECT coalesce(max(id), 0)::float8 AS m FROM events.outbox')).rows[0].m);
+}
+export async function outboxSince(client: pg.Client, afterId: number): Promise<EmittedEvent[]> {
+  const r = await client.query('SELECT room, model, op, row_id::float8 AS row_id, tenant_id FROM events.outbox WHERE id > $1 ORDER BY id', [afterId]);
+  return r.rows.map((x) => ({ room: x.room as string, type: `${x.model}.${PAST[x.op as string]}`, model: x.model as string, row_id: Number(x.row_id), tenant_id: (x.tenant_id as string | null) ?? null }));
+}
+
 export async function runModelTests(client: pg.Client, specsRaw: ModelSpec[]): Promise<ModelTestResult> {
   const specs = new Map(specsRaw.map((s) => [s.name, normalize(s)]));
   const result: ModelTestResult = { passed: 0, problems: [] };
@@ -125,9 +137,17 @@ export async function runModelTests(client: pg.Client, specsRaw: ModelSpec[]): P
       const v = `api.${qi(m)}`;
       const insertHint = 'Make the sample row valid: add "examples" (first one is used) or a "default" to the failing field';
       if (isTenant(spec)) {
+        const mark = await outboxMark(client);
         const a = await insertSample(spec, 'tenant-a');
         if (a.error || a.id === undefined) { fail(m, 'insert as tenant A', a.error ?? 'no id returned', insertHint); continue; }
         result.passed++;
+        if (spec.stream) {
+          const events = (await outboxSince(client, mark)).filter((e) => e.model === m && e.row_id === a.id && e.type === `${m}.created`);
+          const tenantA = (await client.query("SELECT id FROM core.tenants WHERE provider = 'test' AND external_key = 'tenant-a'")).rows[0].id as string;
+          const want = (spec.stream.events ?? ['create']).includes('create') ? spec.stream.rooms.length : 0;
+          check(m, 'a streamed write emits one event per room, in the same transaction', events.length === want, `expected ${want} stream event(s) for the new row, got ${events.length}`, 'The stream trigger is attached by Nexus; do not work around it, describe the problem');
+          check(m, 'stream events carry the tenant of the write', events.every((e) => e.tenant_id === tenantA), 'an event was written for the wrong tenant');
+        }
         const b = await insertSample(spec, 'tenant-b');
         if (b.error || b.id === undefined) { fail(m, 'insert as tenant B', b.error ?? 'no id returned', insertHint); continue; }
         result.passed++;

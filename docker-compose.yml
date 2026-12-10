@@ -106,6 +106,7 @@ services:
       PLATFORM_DB_PASSWORD: ${PLATFORM_DB_PASSWORD}
       JWT_SECRET: ${JWT_SECRET}
       RUNNER_URL: http://runner:8082
+      STREAM_RETENTION: ${STREAM_RETENTION:-24 hours}
     networks: [default, sandbox]
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
